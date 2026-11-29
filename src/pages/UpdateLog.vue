@@ -219,6 +219,8 @@ let measuredOuter = -1
 
 // 正在看之前是已看过，之后是没看过
 const stateOf = (i) => (i === index.value ? 'reading' : i < index.value ? 'read' : 'unread')
+// 模板里每张卡要读三次（data-state、状态文案、链接 tabindex），按 index 一次算好
+const STATES = computed(() => CARDS.value.map((_, i) => stateOf(i)))
 const canPrev = computed(() => index.value < TOTAL.value - 1) // 还有没看过的
 const canNext = computed(() => index.value > 0) // 还有已看过的
 
@@ -257,6 +259,26 @@ function noteSwitch(force = false) {
   lastSwitch = now
   // 值没变就别赋值，免得白白多 patch 一次根节点
   if (combo.value !== quick) combo.value = quick
+}
+
+/* 根节点的内联变量：入场时间表与连击倍数，只在两者之一变化时重建 */
+const rootStyle = computed(() => ({ ...enterVars, '--dur-k': combo.value ? COMBO_K : 1 }))
+
+/* ===== 合成层开关 =====
+ * will-change 常驻会让每张卡各占一层位图，卡数一多就是成倍的显存与合成开销，
+ * 静止时又用不上。只在"切换"这一段真会动的窗口里给上，走完就收回。
+ * 单点最长 --dur-run = 620ms，留一点余量。 */
+const SHIFT_HOLD = 760
+const shifting = ref(false)
+let shiftTimer = 0
+
+function holdShift() {
+  if (!shifting.value) shifting.value = true
+  clearTimeout(shiftTimer)
+  shiftTimer = window.setTimeout(() => {
+    shifting.value = false
+    shiftTimer = 0
+  }, SHIFT_HOLD)
 }
 
 /* ===== 滚轮切换 =====
@@ -319,17 +341,27 @@ function onWheel(event) {
 /** 第 step 层的组内倍数：紧邻中间那张按 GAP_NEAR 让开，同侧其余按 unit 逐层累加 */
 const spreadOf = (step, unit) => (step === 0 ? 0 : Math.sign(step) * (GAP_NEAR + (Math.abs(step) - 1) * unit))
 
-/** 位移与层级走内联样式，三个状态匹配器只管倾斜、缩放、纸面 */
-function cardStyle(i) {
-  const step = i - index.value
-  const depth = Math.abs(step)
-  // 组内位置叠上整组外推，同侧一起挪，间距不变
-  const spread = spreadOf(step, geo.value.step) + Math.sign(step) * geo.value.push
-  return {
-    translate: `${spread * geo.value.pitch}px 0 ${-depth * geo.value.depth}px`,
-    zIndex: String(200 - depth),
-  }
-}
+/* 位移与层级走内联样式，三个状态匹配器只管倾斜、缩放、纸面。
+ * 算在 computed 里而不是模板里的函数：换版时 N 张卡各算一次就够，
+ * 其余任何一次重渲染（悬停、连击、播报）都直接复用这批对象。 */
+const CARD_STYLES = computed(() => {
+  const { pitch, push, step, depth } = geo.value
+  const current = index.value
+  const on = entering.value
+  return CARDS.value.map((_, i) => {
+    const s = i - current
+    const d = Math.abs(s)
+    // 组内位置叠上整组外推，同侧一起挪，间距不变
+    const spread = spreadOf(s, step) + Math.sign(s) * push
+    const style = {
+      translate: `${spread * pitch}px 0 ${-d * depth}px`,
+      zIndex: String(200 - d),
+    }
+    // 入场错峰只按"离正在看那张多远"排，收尾时这条变量随类一起消失
+    if (on) style['--enter-i'] = d
+    return style
+  })
+})
 
 /** 读倾角与放大倍数：只认 CSS 变量，算完的 rotate/scale 在切版过渡中是中间值 */
 function tiltedGeom(stage) {
@@ -408,6 +440,7 @@ watch(
   (to, from) => {
     // 一步跨多张就是直接跳转，按连击的节奏走，别让长位移慢悠悠地爬
     noteSwitch(Math.abs(to - from) > 1)
+    holdShift()
     if (outerOf(to) !== measuredOuter) measure()
   },
   { flush: 'sync' },
@@ -613,6 +646,7 @@ onBeforeUnmount(() => {
   // 入场的两个句柄与那条等待分支一起收干净
   if (enterTimer) clearTimeout(enterTimer)
   if (enterGate) clearTimeout(enterGate)
+  if (shiftTimer) clearTimeout(shiftTimer)
   stopGate?.()
   window.removeEventListener('resize', scheduleMeasure)
   window.removeEventListener('keydown', onKeydown)
@@ -626,8 +660,8 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
   <!-- 入场开关挂在根上：整套动画只认 .is-entering，收尾时撤掉它即回到终态 -->
   <div
     class="log-page"
-    :class="{ 'is-entering': entering, 'is-gated': gated }"
-    :style="[enterVars, { '--dur-k': combo ? COMBO_K : 1 }]"
+    :class="{ 'is-entering': entering, 'is-gated': gated, 'is-shifting': shifting }"
+    :style="rootStyle"
   >
     <!-- 背景：public 里的图 + 压暗层 + 巨型版本底纹 -->
     <div class="log-backdrop" aria-hidden="true">
@@ -666,8 +700,8 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
             :key="card.version"
             class="log-card"
             :class="{ 'log-card--dark': card.dark, 'log-card--end': card.end }"
-            :data-state="stateOf(i)"
-            :style="[cardStyle(i), entering ? { '--enter-i': Math.abs(i - index) } : null]"
+            :data-state="STATES[i]"
+            :style="CARD_STYLES[i]"
             :aria-current="i === index ? 'true' : undefined"
             @click="goTo(i)"
           >
@@ -684,7 +718,7 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
 
             <p class="log-card__state">
               <span class="log-card__signal"></span>
-              <span>{{ STATE_TEXT[stateOf(i)] }}</span>
+              <span>{{ STATE_TEXT[STATES[i]] }}</span>
             </p>
 
             <ul class="log-list">
@@ -705,7 +739,7 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
                       v-if="piece.link"
                       class="log-link"
                       :href="piece.link"
-                      :tabindex="stateOf(i) === 'reading' ? undefined : -1"
+                      :tabindex="STATES[i] === 'reading' ? undefined : -1"
                       target="_blank"
                       rel="noopener noreferrer"
                     >{{ piece.link }}</a>
@@ -762,7 +796,7 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
             <button
               type="button"
               class="log-meter__piece"
-              :data-state="stateOf(i)"
+              :data-state="STATES[i]"
               :aria-current="i === index ? 'true' : undefined"
               :aria-label="`查看 ${card.version}`"
               @click="goTo(i)"
@@ -927,7 +961,7 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
   margin: 0;
   /* 大字数值：数字仍要等宽对齐 */
   font-size: clamp(25px, 2.15vw, 38px);
-  font-weight: 600;
+  font-weight: 800;
   font-variant-numeric: tabular-nums;
   letter-spacing: 0.02em;
   color: var(--on-glass);
@@ -1019,6 +1053,7 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
    * grow 1 ↔ 1.02，grow 3 ↔ 1.06（与原来的 scale 倍数一一对应）。 */
   --card-grow: 0;
   --card-surface: var(--paper);
+  --card-veil: none;
   --card-ink: var(--ink);
 
   position: absolute;
@@ -1031,14 +1066,20 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
   flex-direction: column;
   gap: 12px;
   padding: clamp(18px, 1.7vw, 26px);
-  /* 超椭圆角形：40px 是安全区里已经看得出效果的值；
-     再大就会啃到内容框的角（内边距只有 ~27px，切入点在 93px 附近） */
-  border-radius: 40px;
-  corner-shape: superellipse(2);
+  /* 纯圆角：24px 收在内容框之外（内边距 ~27px），四角只是切掉一点纸边，
+     不啃内容、也不和底纹出血打架。
+     这里刻意不用 corner-shape 的超椭圆角形：非 round 的角形会让圆角裁剪、
+     border 与 box-shadow 改走逐帧构造的路径，切换时每张卡都要多算一遍。 */
+  border-radius: 24px;
   border: 1px solid rgba(255, 255, 255, 0.7);
   /* 底纹要出血，所以裁在卡内 */
   overflow: hidden;
-  background: var(--card-surface);
+  /* 每张卡自带布局与绘制边界：卡内换状态、悬浮改尺寸时，重排重绘不外溢 */
+  contain: layout style paint;
+  /* 已看过的压深直接叠在纸面上（原来靠一个带圆角的绝对定位层，
+     省下的就是那层的合成与圆角遮罩） */
+  background-color: var(--card-surface);
+  background-image: var(--card-veil, none);
   color: var(--card-ink);
   box-shadow: var(--card-shadow);
   /* 位移由脚本写 translate，这里只负责姿态 */
@@ -1047,7 +1088,6 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
      挤在同一个属性里的话，两者只能共享同一条过渡时长，
      悬浮反馈会被切换的 620ms 拖成"飘"过去的。 */
   transform: scale(var(--card-hover, 1));
-  will-change: translate, rotate, transform;
   /* 带角形的层，每帧重画阴影的代价最大：box-shadow 故意不进过渡列表，
      换状态时阴影直接切换（位移动效遮得住），省掉的是每帧一次的路径+模糊重算 */
   transition:
@@ -1058,18 +1098,8 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
     background-color 420ms ease;
 }
 
-/* 压深一层，让已看过的纸面旧一点 */
-.log-card::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  /* corner-shape 不跟着 border-radius 一起继承：漏了这行，遮罩还是圆角矩形而卡片是超椭圆，
-     角上就会漏出一条没压暗的浅边（只有"已看过"那张有遮罩，所以只在左侧卡片上看得见） */
-  corner-shape: inherit;
-  background: var(--card-veil, transparent);
-  pointer-events: none;
-}
+/* 压深一层让已看过的纸面旧一点：这层压深由 .log-card 的 background-image 叠在纸面上，
+   不再单开一个带圆角的绝对定位层（少一层合成、少一次圆角遮罩）。 */
 
 /* ▼▼▼ 三态匹配器：卡片状态样式只由这三条决定 ▼▼▼ */
 /* 没看过：左缘向前倾斜 */
@@ -1117,7 +1147,7 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
 .log-card.log-card--dark {
   --card-surface: rgba(8, 10, 14, 0.72);
   --card-ink: #f7f8fa;
-  --card-veil: transparent;
+  --card-veil: none;
   /* 卡内的墨色与分隔线整体翻过来，卡里所有 var() 跟着变 */
   --ink: #f7f8fa;
   --ink-2: rgba(247, 248, 250, 0.78);
@@ -1284,10 +1314,18 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
   min-height: 0;
   margin: 0;
   padding: 2px 2px 0 0;
-  overflow-y: auto;
+  /* 只有正在看那张的列表要能滚；其余都是"看一眼、点一下"的堆，
+     不必各自养一个滚动容器（层、滚动钩子、内存都省下来）。
+     滚轮分流同样只认正在看那张，见脚本里的 listOwnsWheel。 */
+  overflow: hidden;
   overscroll-behavior: contain;
   list-style: none;
   scrollbar-width: thin;
+}
+
+/* 只有正在看那张把列表交还给滚动 */
+.log-card[data-state='reading'] .log-list {
+  overflow-y: auto;
 }
 
 /* 条目之间用发丝线分，比单纯堆 gap 更像一份清单 */
@@ -1710,6 +1748,14 @@ const backdrop = import.meta.env.BASE_URL + 'images/update-log-bg.webp'
   .log-foot {
     gap: 12px;
   }
+}
+
+/* ===== 合成层的开关 =====
+ * will-change 常驻会让每张卡单独占一层位图，卡越多开销越成倍，静止时又用不上；
+ * 只在入场与切换这两个真会动的时间窗里给上（.is-shifting 由脚本按时长收回）。 */
+.log-page.is-entering .log-card,
+.log-page.is-shifting .log-card {
+  will-change: translate, rotate, transform;
 }
 
 /* 用户要求少动效时，状态直接切 */

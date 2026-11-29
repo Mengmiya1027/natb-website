@@ -1183,8 +1183,8 @@ onBeforeUnmount(() => {
        这一个节点重算一次样式、连带重绘整条顶栏（trace 实测每帧 1ms，
        16.7s 的采样里正好 1006 次 = 帧数）。150% × (300% - 100%) = 正好一条渐变宽。 */
     background-position: calc(var(--pn-flow, 0) * 150%) 50%;
-    /* 每一步只重绘这一小片文字所在的层，不牵着整条顶栏一起重画 */
-    will-change: background-position;
+    /* 每一步的重绘范围本来就只在这条文字自身（background-position 不可合成，
+       靠 will-change 圈不住它），所以这里不写 will-change。 */
   }
 }
 
@@ -1379,7 +1379,13 @@ onBeforeUnmount(() => {
   opacity: 0;
   pointer-events: none;
   transform-origin: 50% 50%;
-  will-change: transform, width, opacity;
+}
+
+/* glide 只随指针悬停 / 键盘焦点在项间滑动：把预告限制在真正会动的窗口里，
+   别让整条导航常驻一张层纹理。width 不可合成，已不再列出。 */
+.pill-nav:hover .pill-nav__glide,
+.pill-nav:focus-within .pill-nav__glide {
+  will-change: transform, opacity;
 }
 
 .pill-nav[data-focus] .pill-nav__glide {

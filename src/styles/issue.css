@@ -181,13 +181,10 @@
 }
 
 @layer components {
-  .natb-glass {
-    background: var(--natb-glass);
-    border: 1px solid var(--natb-glass-border);
-    box-shadow: var(--natb-shadow-card);
-    backdrop-filter: blur(20px) saturate(180%);
-    -webkit-backdrop-filter: blur(20px) saturate(180%);
-  }
+  /* .natb-glass 已删：没有任何模板引用这个类 —— Issue 页是把 --natb-glass 变量直接写在
+   * .natb-detail__card / .natb-comment 上（见 IssueDetail.vue、IssueComment.vue）。
+   * 它留在这里的唯一效果，是让样式表里多一条没人用的 blur(20px) 玻璃层。
+   * 变量本身保留：上面那三处还要用。 */
 
   .natb-rise {
     animation: natb-rise 0.28s cubic-bezier(0.32, 0.72, 0, 1) both;

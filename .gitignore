@@ -41,3 +41,6 @@ __screenshots__/
 
 # Wrangler 本地缓存（部署时生成，不进版本库）
 /.wrangler/
+
+# 开发期临时快照（性能改造前后留的备份文件，不入版本库）
+/backup/

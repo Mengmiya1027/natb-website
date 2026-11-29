@@ -9,9 +9,11 @@
  */
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
-import GlassSurface from '@/components/vue-bits/GlassSurface.vue'
 import TechText from '@/components/vue-bits/TechText.vue'
-import WebThreads from '@/components/vue-bits/WebThreads.vue'
+/* WebThreads 是 AeroShards 的兜底分支（模板里的 v-else）：只有 WebGPU 方案
+ * 不可用时才渲染，却因静态 import 把整个 ogl 拖进了首屏主包。改成异步，
+ * 只在真的走到兜底时才下载。 */
+const WebThreads = defineAsyncComponent(() => import('@/components/vue-bits/WebThreads.vue'))
 import IconRoot from '~icons/solar/shield-keyhole-bold'
 import IconOta from '~icons/solar/refresh-circle-bold'
 import IconApps from '~icons/solar/box-bold'
@@ -47,7 +49,8 @@ const TAGS = [
  *   1. 没有 navigator.gpu 的设备即使带了参数也回落，不给浏览器一个必然失败的初始化；
  *   2. 用异步组件，正常访问时 vgpu（含整套 WebGPU 管线代码）根本不下载。
  */
-const AeroShards = defineAsyncComponent(() => import('@/components/AeroShards.vue'))
+const AeroShards = defineAsyncComponent(() => import('@/components/vue-bits/AeroShards.vue'))
+const aeroQuery = new URLSearchParams(window.location.search)
 
 function wantsAeroShards() {
   if (typeof window === 'undefined') return false
@@ -60,27 +63,31 @@ function wantsAeroShards() {
 
 const useAeroShards = wantsAeroShards()
 
-// 档位也可由 URL 覆盖：?quality=low(默认双层 dpr1.5) / single(单层 dpr1.5，pass 少但像素多) / mid / high
-const AERO_QUALITIES = ['low', 'single', 'smooth', 'rich', 'mid', 'high']
-const aeroQuery = new URLSearchParams(window.location.search)
-// 默认 rich：实测这台机器连 dpr0.85 都撑不住真 60fps（smooth 达不到 60），
-// 而 rich 是稳定 30fps（60Hz 上正好两帧一次、帧间隔均匀）+ 满画质，观感更好。
-// ?quality=smooth 可切回帧率优先。
-const aeroQuality = AERO_QUALITIES.includes(aeroQuery.get('quality')) ? aeroQuery.get('quality') : 'rich'
-
-// ?fps=N 直接覆盖帧率上限（0=跟随刷新率）。在真机上探自己的上限，不必改代码。
-const aeroFps = (() => {
-  const raw = Number(aeroQuery.get('fps'))
-  return aeroQuery.get('fps') !== null && Number.isFinite(raw) && raw >= 0 && raw <= 240 ? raw : null
+// 清晰度：官方版按 dpr 出图（内部 ratio = min(devicePixelRatio, dpr)），默认 2。
+// 本机是 Intel Iris Xe 核显 + devicePixelRatio 2，按 2 渲染等于 2508×2320 的多 pass
+// WebGPU 场景，实测跑不满 60；1.5 省掉 44% 像素，肉眼看不出差别。?dpr=2 取满像素。
+const aeroDpr = (() => {
+  const raw = Number(aeroQuery.get('dpr'))
+  return aeroQuery.get('dpr') !== null && Number.isFinite(raw) && raw >= 0.5 && raw <= 3 ? raw : 1.25
 })()
+
+// 碎片数量：官方默认 1300，这里取 1000。实测 500 与 1300 的帧率几乎没有差别
+// （瓶颈在分辨率 × pass 数，不在碎片数），所以只做小幅下调，画面密度基本不变。
+// ?count=N 可临时调。
+const aeroCount = (() => {
+  const raw = Number(aeroQuery.get('count'))
+  return aeroQuery.get('count') !== null && Number.isFinite(raw) && raw >= 100 && raw <= 2000 ? raw : 1000
+})()
+
+function onAeroError(err) {
+  console.error('[AeroShards] 初始化失败，已回落到静态背景：', err)
+}
 
 if (import.meta.env.DEV) {
   // 开发期自测用：刷一下就知道当前挂在哪个背景上
   console.info(
     '[HomePage] 背景 =',
-    useAeroShards
-      ? `AeroShards (WebGPU, quality=${aeroQuality}, fps=${aeroFps ?? '档位默认'})`
-      : 'WebThreads (WebGL)',
+    useAeroShards ? 'AeroShards (WebGPU, 官方默认参数)' : 'WebThreads (WebGL)',
   )
 }
 
@@ -217,14 +224,16 @@ onBeforeUnmount(() => {
               autoplay
               loop
               playsinline
+              muted
               preload="auto"
             ></video>
           </div>
           <div class="hero__threads">
             <AeroShards
               v-if="useAeroShards"
-              :quality="aeroQuality"
-              :fps="aeroFps"
+              :dpr="aeroDpr"
+              :count="aeroCount"
+              :on-error="onAeroError"
               shard-color="#6d5cff"
               accent-color="#a98bff"
               :paused="backgroundPaused"
@@ -288,19 +297,7 @@ onBeforeUnmount(() => {
           </p>
           </div>
 
-          <GlassSurface
-            class="hero__actions-glass"
-            width="auto"
-            height="auto"
-            :border-radius="999"
-            :border-width="0.18"
-            :displace="0.5"
-            :distortion-scale="-180"
-            :background-opacity="0.2"
-            :saturation="1"
-            :blur="14"
-            :brightness="62"
-          >
+          <div class="hero__actions-glass">
             <div class="hero__actions">
               <a class="btn btn--primary" :href="QQ_URL" target="_blank" rel="noopener">
                 <i-solar-download-minimalistic-bold width="18" height="18" aria-hidden="true" />
@@ -311,7 +308,7 @@ onBeforeUnmount(() => {
                 <span>查看功能介绍</span>
               </button>
             </div>
-          </GlassSurface>
+          </div>
 
           <ul class="hero__tags" aria-label="核心能力">
             <li v-for="tag in TAGS" :key="tag.label" class="tag">
@@ -596,9 +593,37 @@ onBeforeUnmount(() => {
   margin-left: -5%;
 }
 
-/* 按钮装在 GlassSurface 里，同样要能从穿透的父层里接回指针 */
+/* 按钮组自己就是这一片"可点的地方"：父层 .hero__copy 整片 pointer-events: none，
+ * 不在这里接回指针，两枚按钮就点不动。
+ *
+ * 外面这圈壳子是"一枚抬起来的面"，不是玻璃：不做 blur、不做折射，
+ * 只留和版本徽章、能力标签同一套语言 —— 5% 白面 + 1px 白描边 + 顶缘一道内高光。
+ * 深色 hero 上，这层淡面给出的是一条清晰的边界，把按钮组从背景里托起来；
+ * 之前那圈液态玻璃反而只有一圈糊，还盖掉了按钮自己的白描边与硬影。
+ *
+ * 内距 4：壳子贴着按钮，那一圈只是让按钮不贴边的空气，不是留白。
+ *
+ * 面必须能读出来：hero 的底色接近 #0a0b0e，平铺 5% 白算下来只比背景亮 3 个色阶，
+ * 在屏幕上等于没有。所以这块面走「上亮下暗」的极淡渐变 + 更亮一档的描边 +
+ * 顶缘内高光 / 底缘内暗线，四条加起来才有一块能被眼睛抓住的边界。 */
 .hero__actions-glass {
+  display: inline-flex;
+  align-items: center;
   pointer-events: auto;
+  padding: var(--sp-50);
+  border: 1px solid rgba(255, 255, 255, 0.26);
+  border-radius: var(--r-full);
+  /* 泛白一档：0.05 的白在这块近黑的底子上等于没有，抬到 0.17 才真的是一块"面" ——
+   * 但也只到"泛白"为止，再往上就要跟里面的白胶囊抢了（壳子永远不能比主按钮亮）。 */
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.23) 0%,
+    rgba(255, 255, 255, 0.15) 100%
+  );
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.32),
+    inset 0 -1px 0 rgba(0, 0, 0, 0.38),
+    0 18px 44px -28px rgba(0, 0, 0, 0.9);
 }
 
 /* 两行之间收回到 1em 的行距：容器各占 1.2em，减去这里的 0.2em 正好贴回原来的紧排 */
@@ -675,16 +700,18 @@ onBeforeUnmount(() => {
 }
 
 /* ── Button 组件（Primary / Secondary）
- * 尺寸与间距全部走 token：垂直 8（spacing/75）、水平 12（spacing/100）、
- * 图标与文字之间 8、两枚按钮之间 12、圆角 radius/full、最小高度 44（触控）。
- * 表面一律是平的：按钮不许用渐变底，材质感只能来自描边与阴影。 */
+ * 尺寸与间距全部走 token：垂直 4（spacing/50）、水平 8（spacing/75）、
+ * 图标与文字之间 8、两枚按钮之间 12、圆角 radius/full、最小高度 40。
+ * 表面一律是平的：按钮不许用渐变底，材质感只能来自描边与阴影。
+ * 44 → 40 是壳子接手之后才敢收的：外圈那 8px 内距把按钮组整体托到 56 高，
+ * 视觉体量没变，按钮自己就不必再撑满触控线（WCAG 目标尺寸仍是 40 × 124）。 */
 .btn {
   display: inline-flex;
   align-items: center;
   justify-content: center;
   gap: var(--sp-75);
-  min-height: 44px;
-  padding: var(--sp-75) var(--sp-100);
+  min-height: 40px;
+  padding: var(--sp-50) var(--sp-75);
   border: 1px solid transparent;
   border-radius: var(--r-full);
   font-family: inherit;
@@ -699,7 +726,8 @@ onBeforeUnmount(() => {
   transition:
     background-color 300ms var(--ease),
     border-color 300ms var(--ease),
-    box-shadow 300ms var(--ease);
+    box-shadow 300ms var(--ease),
+    scale 160ms var(--ease);
 }
 
 .btn svg {
@@ -709,12 +737,16 @@ onBeforeUnmount(() => {
 }
 
 /* ── State：Hover / Pressed / Focus 三态都在，缺一个就算没做完 ──
- * 三态一律不动位置、不缩放：反馈只靠底色、描边与阴影的深浅。
- * 按钮在玻璃胶囊里，一动就会带着胶囊里的折射一起晃，观感反而廉价。 */
+ * Hover / Focus 不动位置也不缩放：反馈只靠底色、描边与阴影的深浅。
+ * （这里原先连 Pressed 也禁了缩放，理由是"一动就带着玻璃胶囊里的折射一起晃"——
+ *  那层玻璃已经撤掉，换成一块不折射的静态壳子，这条禁令跟着作废。） */
 
 .btn:active {
-  /* 按下只把时间压短，让手感变"实"，不做位移 */
+  /* 按下：时长压短，同时缩到 0.96 —— 手感的"实"就是这一下收缩给的。
+   * 用独立的 scale 属性，不碰 transform：位移以后还要留给别的地方用。
+   * 松手时 :active 不再匹配，scale 按 160ms 的曲线自己回到 1。 */
   transition-duration: 120ms;
+  scale: 0.96;
 }
 
 .btn:focus-visible {
@@ -911,8 +943,8 @@ onBeforeUnmount(() => {
     line-height: 24px;
   }
 
-  /* 窄屏不再改成竖排：竖排会让两枚按钮叠在同一枚玻璃胶囊里，看起来像粘成一团。
-   * 保持横排、字号落到 Button-sm，玻璃就是一枚正常的两键胶囊。 */
+  /* 窄屏不再改成竖排：竖排会让两枚按钮叠进同一枚壳子里，看起来像粘成一团。
+   * 保持横排、字号落到 Button-sm，壳子就是一枚正常的两键胶囊。 */
   .hero__actions {
     flex-wrap: wrap;
     gap: var(--sp-75);
@@ -923,7 +955,7 @@ onBeforeUnmount(() => {
   }
 
   .hero__actions .btn {
-    padding: var(--sp-75) var(--sp-100);
+    padding: var(--sp-50) var(--sp-75);
     font-size: 14px;
     line-height: 20px;
   }

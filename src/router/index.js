@@ -1,8 +1,11 @@
 import { createRouter, createWebHistory } from 'vue-router'
 
 import HomeShell from '@/pages/HomeShell.vue'
-import Issues from '@/pages/Issues.vue'
-import PosterNatbCli111 from '@/pages/PosterNatbCli111.vue'
+
+/* 这两个页面不在首屏链上：Issue 页是独立整页，海报页只能直连打开。
+ * 静态 import 会把它们的全部依赖算进首屏主包，改成路由级懒加载。 */
+const Issues = () => import('@/pages/Issues.vue')
+const PosterNatbCli111 = () => import('@/pages/PosterNatbCli111.vue')
 
 /**
  * 站点路由。

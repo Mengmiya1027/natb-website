@@ -56,7 +56,7 @@ export function setToken(token) {
   writeStore(STORAGE_KEYS.token, token || null)
 }
 
-/* clearToken 可能由任意一次 401 触发，而 Pinia 里的登录态是另一份内存副本。
+/* clearToken 可能由任意一次 401 触发，而 store 里的登录态是另一份内存副本。
  * 不同步清掉的话会出现「顶栏还显示已登录、实际请求却不带凭据」的错位。 */
 const tokenClearedListeners = new Set()
 

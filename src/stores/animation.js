@@ -1,12 +1,11 @@
-import { ref, computed } from 'vue'
-import { defineStore } from 'pinia'
+import { computed, reactive, ref } from 'vue'
 
 /**
  * 开场动画阶段：idle 未开始 → starfield 星空 → morphing 汇聚成字
  * → reveal 静态字渐显 → fading 渐隐 → done 粒子收尾
  * → flying 飞向窗口标题 → landed 结束。
  */
-export const useAnimationStore = defineStore('animation', () => {
+function setupAnimation() {
   const current = ref('idle')
   const playing = ref(false)
   const hasPlayed = ref(false)
@@ -56,4 +55,15 @@ export const useAnimationStore = defineStore('animation', () => {
     land,
     reset,
   }
-})
+}
+
+/* Pinia 已移除。pinia 的 setup store 内部就是 reactive(setup())，所以这里用同一种
+ * 结构接替：state 形状、ref 解包、computed 取值方式都与原来一致，调用方无感知。
+ *
+ * 必须保持单例：HomePage / HomeShell / NavBar / ParticleField / UpdateLog / Issues
+ * 共享同一份开场进度，各自 new 一份会出现「粒子场已在 morphing、顶栏还以为 idle」。 */
+let instance = null
+export function useAnimationStore() {
+  if (!instance) instance = reactive(setupAnimation())
+  return instance
+}

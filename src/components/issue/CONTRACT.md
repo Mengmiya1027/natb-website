@@ -48,6 +48,9 @@ export function getRateLimit()
 
 ### `@/stores/issue.js` — `useIssueStore()`
 
+> 模块级单例（原先用 Pinia，已移除）：`useIssueStore()` 每次返回同一个 `reactive` 对象。
+> **禁止解构**（`const { user } = useIssueStore()` 会丢响应性），统一写 `store.xxx`。
+
 状态：`user` `token` `authState` `authError` `permission` `isLoggedIn` `isOwner` `canManage`
 `canWrite` `proxyBase` `rate` `themeMode` `resolvedTheme`
 

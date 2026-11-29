@@ -58,6 +58,9 @@ const props = defineProps({
 
 const rootRef = ref(null)
 const spotRef = ref(null)
+/** 指针是否落在宿主（或 track 元素）上：只有这时才给光斑预告 transform/opacity。
+ *  光斑默认 opacity: 0，常驻 will-change 等于每张卡白占一张合成层。 */
+const live = ref(false)
 let frame = 0 // 0 = 没在跑：静止即停帧，别让全屏背景一直烧 CPU
 let lastPaint = 0 // 上一帧真正落笔的时间，用来做帧率上限
 let reduced = false
@@ -132,6 +135,8 @@ function measure() {
 
 function onMove(event) {
   if (!rootRef.value || props.disabled || reduced) return
+  // 指针确实在跑：同步一次标志（少动效切回来时不必再等 pointerenter）
+  live.value = true
   if (!box) measure()
   if (!box) return
   tgt.x = event.clientX - box.left
@@ -140,9 +145,16 @@ function onMove(event) {
   kick()
 }
 
+/** 指针进入：接管的那一瞬才把 will-change 挂上（见 .glow__spot.is-live） */
+function onEnter() {
+  if (props.disabled || reduced) return
+  live.value = true
+}
+
 /** 指针离开：只把目标压到 0，光斑顺着阻尼渐隐——不是啪一下就没 */
 function onLeave() {
   if (props.disabled) return
+  live.value = false
   tgt.a = 0
   kick()
 }
@@ -173,6 +185,7 @@ function bind() {
     leaveEl = self
   }
   trackEl.addEventListener('pointermove', onMove, { passive: true })
+  trackEl.addEventListener('pointerenter', onEnter)
   leaveEl.addEventListener('pointerleave', onLeave)
   leaveEl.addEventListener('pointercancel', onLeave)
   if (props.track === 'window') window.addEventListener('resize', measure)
@@ -180,6 +193,7 @@ function bind() {
 
 function unbind() {
   trackEl?.removeEventListener('pointermove', onMove)
+  trackEl?.removeEventListener('pointerenter', onEnter)
   leaveEl?.removeEventListener('pointerleave', onLeave)
   leaveEl?.removeEventListener('pointercancel', onLeave)
   window.removeEventListener('resize', measure)
@@ -217,7 +231,14 @@ onBeforeUnmount(() => {
     <slot />
 
     <!-- 光斑层：定尺寸 + transform 跟随；未覆盖时整层 opacity 为 0 -->
-    <span v-if="glow" ref="spotRef" class="glow__spot" aria-hidden="true" :style="spotStyle" />
+    <span
+      v-if="glow"
+      ref="spotRef"
+      class="glow__spot"
+      :class="{ 'is-live': live }"
+      aria-hidden="true"
+      :style="spotStyle"
+    />
     <slot name="glow" />
   </div>
 </template>
@@ -237,8 +258,13 @@ onBeforeUnmount(() => {
   pointer-events: none;
   /* 出厂不可见；有指针覆盖时才由 JS 抬起来 */
   opacity: 0;
-  /* 单独一层：每帧只动它，渐变只光栅化一次 */
-  will-change: transform, opacity;
+  /* 每帧只动它，渐变只光栅化一次 */
   background: radial-gradient(circle closest-side, var(--glow-c, #60a5fa), transparent var(--glow-f, 62%));
+}
+
+/* 指针真落在卡上时才预告：transform / opacity 都可合成，离开即撤销（is-live 去掉）。
+   常驻声明是纯浪费——光斑默认 opacity: 0，每张卡都会白占一张层纹理。 */
+.glow__spot.is-live {
+  will-change: transform, opacity;
 }
 </style>

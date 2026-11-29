@@ -1,5 +1,4 @@
-import { computed, ref } from 'vue'
-import { defineStore } from 'pinia'
+import { computed, reactive, ref } from 'vue'
 import { toast } from 'vue-sonner'
 
 import {
@@ -34,7 +33,7 @@ import { OWNER_LOGINS, EXTRA_ADMIN_LOGINS, STORAGE_KEYS } from '@/config/github'
 const MANAGE_ROLES = ['admin', 'maintain', 'write']
 const THEME_MODES = ['system', 'light', 'dark']
 
-export const useIssueStore = defineStore('issue', () => {
+function setupIssue() {
   /* ---------------- 登录态 ---------------- */
 
   const user = ref(getCachedUser())
@@ -613,4 +612,16 @@ export const useIssueStore = defineStore('issue', () => {
     setThemeMode,
     clearTheme,
   }
-})
+}
+
+/* Pinia 已移除：这里原先是 defineStore('issue', setupIssue)，语义完全等价，
+ * 19 个消费组件里的 store.xxx 读法一行都不用改。
+ *
+ * 单例只建立一次是有意的：setupIssue 里注册了三个跨模块回调
+ * （onTokenCleared / onQqSessionCleared / onCredentialExpired），
+ * 每份实例各注册一遍就会在 401 时重复弹提示、并让登录态分裂成互不同步的多份。 */
+let instance = null
+export function useIssueStore() {
+  if (!instance) instance = reactive(setupIssue())
+  return instance
+}

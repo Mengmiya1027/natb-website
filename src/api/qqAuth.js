@@ -63,7 +63,7 @@ export function setQqUser(user) {
 }
 
 /* 与 github.js 的 tokenClearedListeners 同一个道理：401 清掉会话后，
- * Pinia 里的 QQ 登录态是另一份内存副本，不跟着清就会留下「顶栏已登录、请求却不带凭据」的假象。 */
+ * store 里的 QQ 登录态是另一份内存副本，不跟着清就会留下「顶栏已登录、请求却不带凭据」的假象。 */
 const qqClearedListeners = new Set()
 
 export function onQqSessionCleared(fn) {

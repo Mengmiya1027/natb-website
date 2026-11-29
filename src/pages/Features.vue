@@ -826,8 +826,12 @@ function onKeydown(event) {
   border-radius: 26px;
   corner-shape: squircle;
   background: rgba(255, 253, 250, 0.62);
-  backdrop-filter: blur(26px) saturate(1.35);
-  -webkit-backdrop-filter: blur(26px) saturate(1.35);
+  /* 两个前缀必须同值：原来标准属性漏了 blur()，Firefox 走标准属性就只剩 saturate，
+   * 那栏玻璃在它那里是"没有模糊的玻璃"。
+   * 半径同时收到 14：26px 在这个尺寸上早已超出视觉收益（B1 预算：常驻 backdrop-filter ≤ 16px），
+   * 成本却按半径的平方涨。 */
+  backdrop-filter: blur(14px) saturate(1.35);
+  -webkit-backdrop-filter: blur(14px) saturate(1.35);
   box-shadow:
     inset 0 0 0 1px rgba(255, 255, 255, 0.72),
     0 24px 60px -40px rgba(29, 29, 31, 0.4);
@@ -940,7 +944,7 @@ function onKeydown(event) {
   /* 消除文字靠 blur，不靠盖色块：
    * 之前既叠 mask 又用 0.9 的纸色，遮罩只剩六成，文字照样从顶栏底下透出来；
    * 反过来把纸色堆到不透明，顶部又变成一块死白的板子，跟底图差得太远。
-   * 现在 blur 给到 26（文字糊成色块就够），纸色只留很薄一层压住反光，
+   * 现在 blur 给到 16（文字糊成色块就够），纸色只留很薄一层压住反光，
    * 再加一点提亮 —— 看起来是"卡片化开了"，不是"上面贴了一张纸"。 */
   background: linear-gradient(
     to top,
@@ -948,8 +952,10 @@ function onKeydown(event) {
     rgba(247, 243, 234, 0.14) 40%,
     rgba(247, 243, 234, 0.3) 100%
   );
-  backdrop-filter: blur(24px) saturate(0.92);
-  -webkit-backdrop-filter: blur(24px) saturate(0.92);
+  /* 16px 是常驻 backdrop-filter 的预算上限（docs/css-discipline.md B1）。
+   * 24 比 16 多花一倍多的采样，而这一层只负责把字糊成色块，多出来的半径一点也看不出来。 */
+  backdrop-filter: blur(16px) saturate(0.92);
+  -webkit-backdrop-filter: blur(16px) saturate(0.92);
   /* 四边柔化：blur 在元素的边界上是"咔嚓"断掉的，不处理会在顶部留下一块
    * 带亮边和模糊边的白色板子。左右各留 30，底部留 52 让它渐隐到没有。 */
   mask-image:
@@ -1186,9 +1192,9 @@ function onKeydown(event) {
   gap: 7px;
   padding: 4px 9px 4px 9px;
   border-radius: 8px;
-  background: rgba(20, 20, 22, 0.58);
-  backdrop-filter: blur(10px) saturate(1.2);
-  -webkit-backdrop-filter: blur(10px) saturate(1.2);
+  /* 原来底下 0.58 的实色还叠一层 blur(10px)：模糊被自己盖住了，看不见却照算，
+   * 而角标是卡片里成排出现的元素（N 张卡 = N 层 backdrop）。给实色，删掉模糊。 */
+  background: rgba(20, 20, 22, 0.78);
   box-shadow: inset 0 0 0 1px rgba(255, 255, 255, 0.14);
   font-size: 10px;
   line-height: 14px;
@@ -1363,7 +1369,8 @@ function onKeydown(event) {
   /* 出场：整摞卡从下方浮起。只动一个合成层（透明度 + 位移 + 微缩放），
    * 每张卡自己的 transform 由 CardSwap 单独管，两者不打架。 */
   animation: stack-in 620ms cubic-bezier(0.16, 0.84, 0.3, 1) both;
-  will-change: transform, opacity;
+  /* 不写 will-change：animation 在跑的时候浏览器本来就会为 transform / opacity 提层（W4），
+   * 再补一条只是把这张层钉到弹窗关掉为止。 */
 }
 
 @keyframes stack-in {
@@ -1789,15 +1796,16 @@ function onKeydown(event) {
   padding: 0;
   border: 0;
   border-radius: 9999px;
-  background: rgba(255, 255, 255, 0.18);
+  /* 34px 的钮上糊 14px 等于整块糊成一片；8px 视觉几乎一样，采样面积只剩四分之一 */
+  background: rgba(255, 255, 255, 0.3);
   /* 颜色由 openFeature 采完这块图的亮度后注入：亮底墨字、暗底白字 */
   color: var(--ink);
   box-shadow:
     inset 0 0 0 1px rgba(255, 255, 255, 0.6),
     inset 0 1px 0 rgba(255, 255, 255, 0.85),
     0 1px 4px rgba(0, 0, 0, 0.12);
-  backdrop-filter: blur(14px) saturate(1.5) brightness(1.32);
-  -webkit-backdrop-filter: blur(14px) saturate(1.5) brightness(1.32);
+  backdrop-filter: blur(8px) saturate(1.5) brightness(1.32);
+  -webkit-backdrop-filter: blur(8px) saturate(1.5) brightness(1.32);
   cursor: pointer;
   transition:
     background 200ms var(--ease),

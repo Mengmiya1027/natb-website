@@ -382,7 +382,7 @@ onBeforeUnmount(() => {
           :class="{ 'is-gone': hintGone }"
           :aria-hidden="hintGone ? 'true' : undefined"
         >
-          <i-ph-hand-swipe-right-bold class="info-hint__icon" width="19" height="19" aria-hidden="true" />
+          <i-lucide-move-horizontal class="info-hint__icon" width="19" height="19" aria-hidden="true" />
           <span class="info-hint__text">滑动鼠标，感受烟花与引力交织</span>
         </p>
       </header>

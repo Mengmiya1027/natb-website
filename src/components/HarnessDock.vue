@@ -8,11 +8,17 @@
  * 注意：页面的挂载点是 App.vue 的 <component :is>，本组件只画左侧那枚玻璃胶囊 ——
  * 页面绝不出现在本组件的 DOM 里。
  */
+import { defineAsyncComponent } from 'vue'
 import HomePage from '@/pages/HomePage.vue'
-import Features from '@/pages/Features.vue'
-import UpdateLog from '@/pages/UpdateLog.vue'
-import ProjectInfo from '@/pages/ProjectInfo.vue'
-import Issues from '@/pages/Issues.vue'
+
+/* 除首页外全部按路由切块。此前这四页是静态 import，于是 Issues 的
+ * markdown-it + highlight.js(18 语言) + dompurify、Features 的整套中文字体
+ * face、UpdateLog 的 3D 卡片都被算进了首屏主包（实测 1187 KB）。
+ * 首页保持静态：启动即展示，异步会换来一次空白。 */
+const Features = defineAsyncComponent(() => import('@/pages/Features.vue'))
+const UpdateLog = defineAsyncComponent(() => import('@/pages/UpdateLog.vue'))
+const ProjectInfo = defineAsyncComponent(() => import('@/pages/ProjectInfo.vue'))
+const Issues = defineAsyncComponent(() => import('@/pages/Issues.vue'))
 
 /* 图标走 unplugin-icons 构建期按需编译：不联网请求，也不把整套图标集打进包。
  * 统一用 solar 的 bold —— 描边约 2px，比线性图标粗一倍，小尺寸下仍然清楚。

@@ -1,25 +1,84 @@
-<script setup>
-/**
- * AeroShards —— react-bits 的 WebGPU 碎片背景
- *
- * 忠实移植自 react.jsx 原版：着色器字符串、常量表、vgpu 管线调用与渲染顺序全部原样保留，
- * 没有为了"好读"去改一个字符。只换框架接线：
- *   useRef → template ref，useEffect → onMounted/onUnmounted，props 默认值 → defineProps，
- *   onError 回调 → error 事件。
- *
- * 另有三处本地化：
- *   1. 类名与 canvas 尺寸交给 scoped 样式（原版靠 Tailwind + 独立 css 文件）；
- *   2. WebGPU 拿不到或 vgpu 初始化失败时安静返回，兜底由父组件决定（首页是 hero__fallback）；
- *   3. 停帧开关：props.paused 或系统要求少动效时不再续帧，画面停在最后一帧。
- */
-import { onMounted, onUnmounted, ref, shallowRef, watch } from 'vue'
-import { draw, effect, frame, init, sampler, storage, surface, target, uniforms } from 'vgpu'
+<script lang="ts">
+import type { StyleValue } from 'vue';
+import { draw, frame, init, sampler, storage, surface, target, uniforms } from 'vgpu';
+
+export interface AeroShardsProps {
+  shardColor?: string;
+  accentColor?: string;
+  backgroundColor?: string;
+  lightMode?: boolean;
+  placement?: 'full' | 'left' | 'right' | 'center';
+  material?: 'glass' | 'chrome';
+  count?: number;
+  shardSize?: number;
+  spread?: number;
+  twist?: number;
+  billow?: number;
+  speed?: number;
+  scale?: number;
+  depthOfField?: number;
+  glow?: number;
+  grain?: number;
+  vignette?: number;
+  intro?: boolean;
+  mouseInteraction?: boolean;
+  mouseStrength?: number;
+  markers?: 'plus' | 'dots' | 'none';
+  pulseOnClick?: boolean;
+  holdToGather?: boolean;
+  parallax?: number;
+  paused?: boolean;
+  dpr?: number;
+  className?: string;
+  style?: StyleValue;
+  onError?: (error: Error) => void;
+}
+
+type RGB = [number, number, number];
+
+interface Shard {
+  level: number;
+  phase: number;
+  lane: number;
+  layer: number;
+  size: number;
+  shape: number[];
+  sides: number;
+  thickness: number;
+  yaw: number;
+  bank: number;
+  pitch: number;
+  tint: number;
+  drift: number[];
+  rate: number[];
+  flutter: number[];
+  arrive: number;
+  sign: number;
+  slot: number[];
+  offset: number[];
+  velocity: number[];
+  tilt: number;
+  tiltVelocity: number;
+  flash: number;
+  gather: number;
+  joined: boolean;
+  position: number[];
+  s: number;
+}
+
+interface Ring {
+  x: number;
+  y: number;
+  age: number;
+}
+
+type Pass = ReturnType<typeof draw>;
 
 const ROOT = 'aero-shards';
 const CANVAS = 'aero-shards-canvas';
 
 const PLACEMENTS = ['full', 'left', 'right', 'center'];
-const MATERIALS = {
+const MATERIALS: Record<string, number[]> = {
   glass: [0, 0, 0, 0],
   chrome: [1, 0, 0, 0]
 };
@@ -36,7 +95,7 @@ const GROWTH = [1, 1.3, 1.8, 2.6, 3.6];
 const FADE = [1, 0.8, 0.52, 0.32, 0.2];
 const LEVELS = DEPTHS.length;
 const INTRO_SECONDS = 3.4;
-const MARKER_STYLES = { plus: 0, dots: 1 };
+const MARKER_STYLES: Record<string, number> = { plus: 0, dots: 1 };
 const MARKER_FLOATS = 8;
 const MARKER_PHASES = [
   [0.37, 0.61],
@@ -47,7 +106,9 @@ const MARKER_PHASES = [
 ];
 const MAX_RINGS = 4;
 const RING_SECONDS = 2.6;
-const BLOOM_LEVELS = 4;
+// 原版 4 级 bloom：每级一轮 downsample+blur+composite，等于 4×3 个全屏 pass。
+// 降到 2 级（与原自制版一致），finish 里后两级复用最后一级纹理，光晕观感几乎不变。
+const BLOOM_LEVELS = 2;
 const FULL_SLOPES = [
   [0.2, -0.78],
   [-0.72, 0.02],
@@ -507,7 +568,24 @@ fn fs_edge(in: VertexOut) -> FragmentOut {
 }
 `;
 
-const LAYER_BLUR_SHADER = `
+const SCREEN_VERTEX = `
+struct ScreenOut {
+  @builtin(position) position: vec4f,
+  @location(0) uv: vec2f,
+}
+
+@vertex
+fn vs_screen(@builtin(vertex_index) index: u32) -> ScreenOut {
+  var corners = array<vec2f, 3>(vec2f(-1.0, -1.0), vec2f(3.0, -1.0), vec2f(-1.0, 3.0));
+  var coords = array<vec2f, 3>(vec2f(0.0, 1.0), vec2f(2.0, 1.0), vec2f(0.0, -1.0));
+  var out: ScreenOut;
+  out.position = vec4f(corners[index], 0.0, 1.0);
+  out.uv = coords[index];
+  return out;
+}
+`;
+
+const LAYER_BLUR_SHADER = `${SCREEN_VERTEX}
 struct Spread { texel: vec4f }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -529,7 +607,7 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-const SHADOW_SHADER = `
+const SHADOW_SHADER = `${SCREEN_VERTEX}
 struct Shade {
   info: vec4f,
   more: vec4f,
@@ -566,7 +644,7 @@ fn fs_main(@builtin(position) pixel: vec4f) -> @location(0) vec4f {
 }
 `;
 
-const COMPOSITE_SHADER = `
+const COMPOSITE_SHADER = `${SCREEN_VERTEX}
 struct Blend { info: vec4f }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -674,7 +752,7 @@ fn fs_main(in: MarkerOut) -> @location(0) vec4f {
 }
 `;
 
-const PREFILTER_SHADER = `
+const PREFILTER_SHADER = `${SCREEN_VERTEX}
 struct Bloom { texel: vec4f }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -694,7 +772,7 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-const DOWNSAMPLE_SHADER = `
+const DOWNSAMPLE_SHADER = `${SCREEN_VERTEX}
 struct Bloom { texel: vec4f }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -712,7 +790,7 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-const BLUR_SHADER = `
+const BLUR_SHADER = `${SCREEN_VERTEX}
 struct Bloom { texel: vec4f }
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var linearSampler: sampler;
@@ -729,7 +807,7 @@ fn fs_main(@location(0) uv: vec2f) -> @location(0) vec4f {
 }
 `;
 
-const FINISH_SHADER = `
+const FINISH_SHADER = `${SCREEN_VERTEX}
 struct Finish {
   info: vec4f,
   paper: vec4f,
@@ -790,16 +868,16 @@ fn fs_main(@location(0) uv: vec2f, @builtin(position) pixel: vec4f) -> @location
 }
 `;
 
-const clamp = (value, min, max) => Math.min(max, Math.max(min, value));
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
 
-const smoother = x => {
+const smoother = (x: number) => {
   const t = clamp(x, 0, 1);
   return t * t * t * (t * (t * 6 - 15) + 10);
 };
 
-let probe = null;
+let probe: CanvasRenderingContext2D | null = null;
 
-const parseColor = (value, fallback) => {
+const parseColor = (value: string, fallback: RGB | null): RGB | null => {
   if (value === 'transparent') return null;
   if (typeof document === 'undefined') return fallback;
   if (!probe) probe = document.createElement('canvas').getContext('2d');
@@ -820,7 +898,7 @@ const parseColor = (value, fallback) => {
 const prefersReduced = () =>
   typeof window !== 'undefined' && (window.matchMedia?.('(prefers-reduced-motion: reduce)').matches ?? false);
 
-const latticeHash = (a, b, c, d) => {
+const latticeHash = (a: number, b: number, c: number, d: number) => {
   let h = Math.imul(a + 0x9e3779b9, 0x85ebca6b) ^ Math.imul(b + 0x632be5ab, 0xc2b2ae35);
   h ^= Math.imul(c + 0x27d4eb2f, 0x165667b1) ^ Math.imul(d + 0x7f4a7c15, 0x9e3779b1);
   h = Math.imul(h ^ (h >>> 15), 0x2c1b3c6d);
@@ -828,14 +906,14 @@ const latticeHash = (a, b, c, d) => {
   return ((h ^ (h >>> 15)) >>> 0) / 4294967296;
 };
 
-const random = seed => () => {
+const random = (seed: number) => () => {
   seed = (seed + 0x6d2b79f5) | 0;
   let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
   t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
   return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
 };
 
-const ribbonPoint = (placement, level, s, aspect, out) => {
+const ribbonPoint = (placement: number, level: number, s: number, aspect: number, out: number[]) => {
   let u;
   let v;
   let d;
@@ -871,9 +949,9 @@ const ribbonPoint = (placement, level, s, aspect, out) => {
   return out;
 };
 
-const createShards = (count, seed) => {
+const createShards = (count: number, seed: number): Shard[] => {
   const next = random(seed);
-  const shards = [];
+  const shards: Shard[] = [];
   let made = 0;
   for (let level = 0; level < LEVELS; level += 1) {
     const amount = level === LEVELS - 1 ? count - made : Math.round(count * SHARE[level]);
@@ -948,172 +1026,98 @@ const createShards = (count, seed) => {
   return shards;
 };
 
-/**
- * 性能档位。原版一套参数硬扛所有机器：dpr 2、5 层深度 × 2 组 layer target、4 级 bloom、
- * 1300 个碎片 —— 首页 1530x761 的容器在 dpr2 下等于 3060x1522 的全屏 pass 跑十几遍。
- * 这里把吃性能的四件事做成档位；dpr / fps / bloomLevels / layerScales / count 都能单独覆盖。
- * 注意：bloomLevels 与 layerScales 在挂载时生效（要按尺寸预建 target），
- * 运行时改只对 dpr / fps / count 有效 —— 想换档请改 quality（换档位会重建）。
- */
-const QUALITY = {
-  // low：双层 [1, 0.5]。远景 4 层跑在半分辨率 target 上，全屏当量 12.94 < 单层 16.94，
-  // 且 group1 自带 blurred → 景深层次天然恢复。代价是 pass/帧 31（单层 23）。
-  // 实测：像素吞吐是唯一瓶颈（pass 数无影响），且用户对掉帧远比像素清晰度敏感。
-  // 所以这里 dpr 只作**起始值** 1.0，帧率不设限（fps 0 = 跟随 rAF/vsync），
-  // 挂载后由 start() 里的一次性探测决定能否上探到 1.25 / 1.5（最多上探一次、回退一次）。
-  // fps 45 是实测结果：dpr1 双层满 60fps 需 904 Mpx/s，超出本机上限（680 顺 / 706 略差），
-  // 不限帧会在 60/45/30 之间抖动，主观比稳定的 45fps 更"不顺"。想探上限用 ?fps=50 / 60。
-  low: { dpr: 1, fps: 45, bloomLevels: 2, layerScales: LAYER_SCALES, count: 1100 },
-  // single：一键切回「单层 + dpr1.5」那版（pass 少 8 个、像素多 31%），留着给 CPU 吃紧的机器用
-  single: { dpr: 1.5, fps: 30, bloomLevels: 2, layerScales: [1], count: 1100 },
-  // smooth：帧率优先。60Hz 屏上只有 60/30/20 是真稳定帧率，45/50/55 会塌成 30，所以这里直接要 60。
-  // dpr 0.85 是拿清晰度换满 60fps：像素随 dpr² 走，0.85² ≈ 0.72。
-  smooth: { dpr: 0.85, fps: 60, bloomLevels: 2, layerScales: LAYER_SCALES, count: 1100 },
-  // rich：画质优先。30fps 在 60Hz 上正好两帧一次、帧间隔一致，观感比抖动的 60 稳；
-  // 省下的预算换成更厚的画面（bloom 3 级 + 1300 碎片满值）。
-  // 背景是装饰，不是主角：整页交互掉帧的根因是它在抢 GPU，所以这里压基础占用
-  // （dpr 1→0.9 = 像素 −19%、bloom 3→2、count 1300→1000 = 模拟与上传 −23%），
-  // 配合下面「交互让路」——用户操作页面时它一帧都不画。
-  rich: { dpr: 0.9, fps: 60, bloomLevels: 2, layerScales: LAYER_SCALES, count: 1000 },
-  mid: { dpr: 1, fps: 45, bloomLevels: 3, layerScales: LAYER_SCALES, count: 1100 },
-  high: { dpr: 1.5, fps: 60, bloomLevels: BLOOM_LEVELS, layerScales: LAYER_SCALES, count: 1300 },
-}
+type SettingsInput = Required<Omit<AeroShardsProps, 'className' | 'style' | 'onError'>>;
 
-const props = defineProps({
-  /** 性能档位：low / mid / high，默认 low（原版那套参数在桌面高分屏上会直接把页面按住） */
-  quality: { type: String, default: 'low' },
-  /** 帧率上限，null = 跟档位走（low 30 / mid 45 / high 60） */
-  fps: { type: Number, default: null },
-  /** bloom 级数 1..4，null = 跟档位走 */
-  bloomLevels: { type: Number, default: null },
-  /** layer 缩放数组：[1] 单层 / [1, 0.5] 双层，null = 跟档位走 */
-  layerScales: { type: Array, default: null },
-  shardColor: { type: String, default: '#896ABD' },
-  accentColor: { type: String, default: '#A855F7' },
-  backgroundColor: { type: String, default: 'transparent' },
-  lightMode: { type: Boolean, default: false },
-  placement: { type: String, default: 'full' },
-  material: { type: String, default: 'glass' },
-  /** 碎片数，null = 跟档位走（low 900 / mid 1100 / high 1300） */
-  count: { type: Number, default: null },
-  shardSize: { type: Number, default: 1 },
-  spread: { type: Number, default: 1 },
-  twist: { type: Number, default: 1 },
-  billow: { type: Number, default: 1 },
-  speed: { type: Number, default: 1 },
-  scale: { type: Number, default: 1 },
-  depthOfField: { type: Number, default: 0.75 },
-  glow: { type: Number, default: 0.35 },
-  grain: { type: Number, default: 0.06 },
-  vignette: { type: Number, default: 0.3 },
-  intro: { type: Boolean, default: true },
-  mouseInteraction: { type: Boolean, default: true },
-  mouseStrength: { type: Number, default: 0.6 },
-  markers: { type: String, default: 'plus' },
-  pulseOnClick: { type: Boolean, default: true },
-  holdToGather: { type: Boolean, default: true },
-  parallax: { type: Number, default: 0.5 },
-  /** 少动效模式下停帧：不再续帧，只留最后一帧静态画面 */
-  paused: { type: Boolean, default: false },
-  /** 像素比上限，null = 跟档位走（low 1.5 / mid 1 / high 1.5）。实际渲染 = min(devicePixelRatio, dpr)，所以 dpr1 屏不会浪费 */
-  dpr: { type: Number, default: null },
-  /** 单层（low）档要不要开景深模糊。开=每层多两张全尺寸 temp + 三个全屏 pass，代价约 1.6 倍像素，默认关 */
-  depthBlur: { type: Boolean, default: false },
-})
+const resolveSettings = (p: SettingsInput) => ({
+  shard: parseColor(p.shardColor, [0.42, 0.74, 0.54]) ?? [0.42, 0.74, 0.54],
+  accent: parseColor(p.accentColor, [0.49, 1, 0.4]) ?? [0.49, 1, 0.4],
+  paper: parseColor(p.backgroundColor, null),
+  lightMode: p.lightMode,
+  placement: Math.max(0, PLACEMENTS.indexOf(p.placement)),
+  material: MATERIALS[p.material] ?? MATERIALS.glass,
+  count: Math.round(clamp(p.count, 100, 6000)),
+  shardSize: clamp(p.shardSize, 0.2, 4),
+  spread: clamp(p.spread, 0, 3),
+  twist: clamp(p.twist, 0, 3),
+  billow: clamp(p.billow, 0, 3),
+  speed: clamp(p.speed, 0, 4),
+  scale: clamp(p.scale, 0.4, 2.5),
+  depthOfField: clamp(p.depthOfField, 0, 1),
+  glow: clamp(p.glow, 0, 2),
+  grain: clamp(p.grain, 0, 0.5),
+  vignette: clamp(p.vignette, 0, 1),
+  intro: p.intro,
+  mouseInteraction: p.mouseInteraction,
+  mouseStrength: clamp(p.mouseStrength, 0, 1),
+  markers: MARKER_STYLES[p.markers] ?? -1,
+  pulseOnClick: p.pulseOnClick,
+  holdToGather: p.holdToGather,
+  parallax: clamp(p.parallax, 0, 1),
+  paused: p.paused,
+  dpr: Math.max(0.5, p.dpr)
+});
 
-const emit = defineEmits(['error'])
+type Settings = ReturnType<typeof resolveSettings>;
+</script>
 
-const containerRef = ref(null)
+<script setup lang="ts">
+import { computed, onBeforeUnmount, onMounted, ref } from 'vue';
 
-/**
- * 参数到渲染状态的换算。原版在每次 React 渲染里重算一份新 settings 对象，
- * 帧循环靠对象身份变化（state.seen !== s）判断"参数动过了，要重置静默计数"，
- * 这里用 watch 维持同一条契约。
- */
-const readSettings = () => {
-  const tier = QUALITY[props.quality] ?? QUALITY.low
-  const layerScales = Array.isArray(props.layerScales) && props.layerScales.length ? props.layerScales : tier.layerScales
-  return {
-  shard: parseColor(props.shardColor, [0.54, 0.42, 0.74]) ?? [0.54, 0.42, 0.74],
-  accent: parseColor(props.accentColor, [0.66, 0.33, 0.97]) ?? [0.66, 0.33, 0.97],
-  paper: parseColor(props.backgroundColor, null),
-  lightMode: props.lightMode,
-  placement: Math.max(0, PLACEMENTS.indexOf(props.placement)),
-  material: MATERIALS[props.material] ?? MATERIALS.glass,
-  count: Math.round(clamp(props.count ?? tier.count, 100, 6000)),
-  shardSize: clamp(props.shardSize, 0.2, 4),
-  spread: clamp(props.spread, 0, 3),
-  twist: clamp(props.twist, 0, 3),
-  billow: clamp(props.billow, 0, 3),
-  speed: clamp(props.speed, 0, 4),
-  scale: clamp(props.scale, 0.4, 2.5),
-  depthOfField: clamp(props.depthOfField, 0, 1),
-  glow: clamp(props.glow, 0, 2),
-  grain: clamp(props.grain, 0, 0.5),
-  vignette: clamp(props.vignette, 0, 1),
-  intro: props.intro,
-  mouseInteraction: props.mouseInteraction,
-  mouseStrength: clamp(props.mouseStrength, 0, 1),
-  markers: MARKER_STYLES[props.markers] ?? -1,
-  pulseOnClick: props.pulseOnClick,
-  holdToGather: props.holdToGather,
-  parallax: clamp(props.parallax, 0, 1),
-  paused: props.paused,
-  depthBlur: props.depthBlur,
-  dpr: Math.max(0.5, props.dpr ?? tier.dpr),
-  // fps = 0 表示不限帧（跟随 rAF/vsync）；其余值夹到 10~240
-  fps: (props.fps ?? tier.fps) > 0 ? clamp(props.fps ?? tier.fps, 10, 240) : 0,
-  bloomLevels: Math.round(clamp(props.bloomLevels ?? tier.bloomLevels, 1, BLOOM_LEVELS)),
-  layerScales,
-  }
-}
+const props = withDefaults(defineProps<AeroShardsProps>(), {
+  shardColor: '#6ABD89',
+  accentColor: '#7CFF67',
+  backgroundColor: 'transparent',
+  lightMode: false,
+  placement: 'full',
+  material: 'glass',
+  count: 1300,
+  shardSize: 1,
+  spread: 1,
+  twist: 1,
+  billow: 1,
+  speed: 1,
+  scale: 1,
+  depthOfField: 0.75,
+  glow: 0.35,
+  grain: 0.06,
+  vignette: 0.3,
+  intro: true,
+  mouseInteraction: true,
+  mouseStrength: 0.6,
+  markers: 'plus',
+  pulseOnClick: true,
+  holdToGather: true,
+  parallax: 0.5,
+  paused: false,
+  dpr: 2,
+  className: '',
+  style: undefined,
+  onError: undefined
+});
 
-const settingsRef = shallowRef(readSettings())
+const containerRef = ref<HTMLDivElement | null>(null);
+const settings = computed<Settings>(() => resolveSettings(props as SettingsInput));
+let teardown: (() => void) | undefined;
 
-watch(
-  props,
-  () => {
-    settingsRef.value = readSettings()
-  },
-  { deep: true },
-)
-
-// 停帧时循环已经退出，取消 paused 得把它叫回来（少动效偏好变化走 start() 里的监听）
-watch(
-  () => props.paused,
-  paused => {
-    if (!paused) wake?.()
-  },
-)
-
-/** 卸载时由 onMounted 挂上的收尾函数：取消 rAF、摘监听、销毁 GPU 资源 */
-let teardown = null
-/** 停帧状态下把帧循环叫回来（onMounted 里接上，props 变化时用） */
-let wake = null
-
-onMounted(() => {
+const setup = (): (() => void) | undefined => {
   const container = containerRef.value;
-  if (!container) return;
-
+  if (!container) return undefined;
   const canvas = document.createElement('canvas');
   canvas.className = CANVAS;
   container.appendChild(canvas);
 
   let disposed = false;
-  let gpu = null;
+  let gpu: Awaited<ReturnType<typeof init>> | null = null;
   let raf = 0;
-  const cleanups = [];
+  const cleanups: Array<() => void> = [];
 
-  // WebGPU 上下文拿不到 / vgpu 初始化抛错：不向上抛、不黑屏，安静收尾把兜底留给父组件
-  const fail = error => {
+  const fail = (error: unknown) => {
     if (disposed) return;
     disposed = true;
     cancelAnimationFrame(raf);
     gpu?.dispose();
     gpu = null;
-    // 异常永远不许静默：父组件不监听 error 事件时，这里就是唯一的出口
-    console.error('[AeroShards] fail', error);
-    emit('error', error instanceof Error ? error : new Error(String(error)));
+    props.onError?.(error instanceof Error ? error : new Error(String(error)));
   };
 
   const start = async () => {
@@ -1125,14 +1129,11 @@ onMounted(() => {
       return;
     }
     cleanups.push(instance.onError(fail));
-    const format = navigator.gpu.getPreferredCanvasFormat();
-    // 0 = 还没探测（直接用档位 dpr）；探测出上限后由 setDprCap 写入。
-    // 必须在 sizeFor 之前声明：start() 第一件事就是调 sizeFor()。
-    let adaptiveDpr = 0;
-    const sizeFor = () => {
-      // 自适应 dpr 只当上限用：min(设备像素比, 档位 dpr, 探测出来的上限)，无论怎么调都不会超过 1.5
-      const capDpr = adaptiveDpr > 0 ? Math.min(settingsRef.value.dpr, adaptiveDpr) : settingsRef.value.dpr;
-      const ratio = Math.min(window.devicePixelRatio || 1, Math.min(capDpr, 1.5));
+    const format = (
+      navigator as Navigator & { gpu: { getPreferredCanvasFormat(): string } }
+    ).gpu.getPreferredCanvasFormat();
+    const sizeFor = (): [number, number] => {
+      const ratio = Math.min(window.devicePixelRatio || 1, settings.value.dpr);
       return [
         Math.max(1, Math.round(container.clientWidth * ratio)),
         Math.max(1, Math.round(container.clientHeight * ratio))
@@ -1151,13 +1152,11 @@ onMounted(() => {
       addressModeV: 'clamp-to-edge'
     });
     const scene = target(instance, { size: output.size, format: 'rgba16float' });
-    const levelSize = index => [
+    const levelSize = (index: number): [number, number] => [
       Math.max(1, Math.round(output.size[0] / 2 ** (index + 1))),
       Math.max(1, Math.round(output.size[1] / 2 ** (index + 1)))
     ];
-    // 档位决定的 bloom 级数：级数越少，每帧少 3 个全屏 pass
-    const bloomCount = settingsRef.value.bloomLevels;
-    const levels = Array.from({ length: bloomCount }, (_, index) => ({
+    const levels = Array.from({ length: BLOOM_LEVELS }, (_, index) => ({
       main: target(instance, { size: levelSize(index), format: 'rgba16float' }),
       spare: target(instance, { size: levelSize(index), format: 'rgba16float' })
     }));
@@ -1167,47 +1166,30 @@ onMounted(() => {
       forward: [0, 0, -1, 0],
       right: [1, 0, 0, 0],
       up: [0, 1, 0, 0],
-      shard: [0.54, 0.42, 0.74, 0.5],
-      accent: [0.66, 0.33, 0.97, 0],
+      shard: [0.42, 0.74, 0.54, 0.5],
+      accent: [0.49, 1, 0.4, 0],
       marker: [0, 1, 4, CAMERA],
       surface: [7, 0, 0, 2.4]
     });
-    // ── 启动自适应 dpr：探测一次 → 最多上探一档 → 上探后复查，超标就退回 1.0 并锁定 ──
-    // 绝不做逐帧 DRS：那会让画面呼吸。adaptiveDpr = 0 表示还没探测（用档位 dpr）。
-    // 注意：声明必须留在 sizeFor() 之前，否则 start() 首次调用会撞 TDZ（Cannot access before initialization）。
-    let probeActive = true;
-    let probeSkip = 20;
-    let probeSamples = [];
-    let probeBase = 0;
-    let recheckActive = false;
-    let recheckSkip = 0;
-    let recheckSamples = [];
-
-    let markerCapacity = 0;
-    let markerBuffer = null;
-    let markerData = new Float32Array(0);
-    const markerDraw = draw(instance, {
-      shader: MARKER_SHADER,
-      vertices: 6,
-      cull: 'none',
-      depth: false,
-      blend: 'premultiplied',
-      label: 'aero-shards-markers'
-    });
-    const ensureMarkers = needed => {
-      if (needed <= markerCapacity && markerBuffer) return;
-      markerCapacity = Math.max(needed, 512);
-      markerData = new Float32Array(markerCapacity * MARKER_FLOATS);
-      markerBuffer = storage(instance, markerData.byteLength, 'read');
-      markerDraw.set({ scene: frameParams, markers: markerBuffer });
+    const channel = new MessageChannel();
+    cleanups.push(() => channel.port1.close());
+    const breathe = () =>
+      new Promise<unknown>(resolve => {
+        channel.port1.onmessage = resolve;
+        channel.port2.postMessage(0);
+      });
+    const pending: Promise<unknown>[] = [];
+    const prepare = (item: Pass, signature: Parameters<Pass['compile']>[0]) => {
+      const ready = item.compile(signature);
+      ready.catch(() => {});
+      pending.push(ready);
+      return item;
     };
-    ensureMarkers(512);
-    const groupSize = scale => [
+    const groupSize = (scale: number): [number, number] => [
       Math.max(1, Math.round(output.size[0] * scale)),
       Math.max(1, Math.round(output.size[1] * scale))
     ];
-    // 档位决定的 layer 组数：[1] 单层（省掉一半深度 pass）/[1, 0.5] 双层（原版）
-    const groups = settingsRef.value.layerScales.map((scale, index) => ({
+    const groups = LAYER_SCALES.map((scale, index) => ({
       scale,
       layer: target(instance, { size: groupSize(scale), format: 'rgba16float', depth: 'depth32float' }),
       shaded: target(instance, { size: groupSize(scale), format: 'rgba16float' }),
@@ -1215,86 +1197,95 @@ onMounted(() => {
       blurred: target(instance, { size: index === 0 ? [1, 1] : groupSize(scale), format: 'rgba16float' }),
       softReady: index !== 0
     }));
-    const layerParams = DEPTHS.map(() => uniforms(instance, { view: [1, 1, 1, 0], look: [0.7, 0, 0, 0] }));
-    const spreadX = DEPTHS.map(() => uniforms(instance, { texel: [0, 0, 0, 0] }));
-    const spreadY = DEPTHS.map(() => uniforms(instance, { texel: [0, 0, 0, 0] }));
-    const mixParams = DEPTHS.map(() => uniforms(instance, { info: [1, 0, 0, 0] }));
-    const shadeParams = DEPTHS.map(() => uniforms(instance, { info: [0, 0, 0, 0], more: [0, 0, 0, 0] }));
-    const shardSolid = DEPTHS.map((_, level) =>
+    const params = groups.map(() => uniforms(instance, { view: [1, 1, 1, 0], look: [0.7, 0, 0, 0] }));
+    const shades = groups.map(() => uniforms(instance, { info: [0, 0, 0, 0], more: [0, 0, 0, 0] }));
+    const solids: Pass[] = [];
+    const edges: Pass[] = [];
+    const shadows: Pass[] = [];
+    for (let index = 0; index < groups.length; index += 1) {
+      const group = groups[index];
+      solids.push(
+        prepare(
+          draw(instance, {
+            shader: SHARD_SHADER,
+            entry: { fragment: 'fs_solid' },
+            vertices: 6,
+            cull: 'none',
+            depth: { write: true, compare: 'less' },
+            label: `aero-shards-solid-${index}`
+          }),
+          group.layer
+        )
+      );
+      await breathe();
+      if (disposed) return;
+      edges.push(
+        prepare(
+          draw(instance, {
+            shader: SHARD_SHADER,
+            entry: { fragment: 'fs_edge' },
+            vertices: 6,
+            cull: 'none',
+            depth: { write: false, compare: 'less' },
+            blend: 'premultiplied',
+            label: `aero-shards-edge-${index}`
+          }),
+          group.layer
+        )
+      );
+      await breathe();
+      if (disposed) return;
+      shadows.push(
+        prepare(
+          draw(instance, {
+            shader: SHADOW_SHADER,
+            label: `aero-shards-shadow-${index}`,
+            set: { source: group.layer, depthMap: group.layer.depth, shadeInfo: shades[index] }
+          }),
+          group.shaded
+        )
+      );
+    }
+    let markerCapacity = 0;
+    let markerBuffer: ReturnType<typeof storage> | null = null;
+    let markerData = new Float32Array(0);
+    const markerDraw = prepare(
       draw(instance, {
-        shader: SHARD_SHADER,
-        entry: { fragment: 'fs_solid' },
+        shader: MARKER_SHADER,
         vertices: 6,
         cull: 'none',
-        depth: { write: true, compare: 'less' },
-        label: `aero-shards-solid-${level}`
-      })
-    );
-    const shardEdge = DEPTHS.map((_, level) =>
-      draw(instance, {
-        shader: SHARD_SHADER,
-        entry: { fragment: 'fs_edge' },
-        vertices: 6,
-        cull: 'none',
-        depth: { write: false, compare: 'less' },
+        depth: false,
         blend: 'premultiplied',
-        label: `aero-shards-edge-${level}`
-      })
+        label: 'aero-shards-markers'
+      }),
+      scene
     );
-    const layerPasses = DEPTHS.map((_, level) =>
-      groups.map((group, index) => ({
-        shadow: effect(instance, SHADOW_SHADER, {
-          label: `aero-shards-shadow-${level}-${index}`,
-          set: { source: group.layer, depthMap: group.layer.depth, shadeInfo: shadeParams[level] }
-        }),
-        blurX: effect(instance, LAYER_BLUR_SHADER, {
-          label: `aero-shards-depth-x-${level}-${index}`,
-          set: { source: group.shaded, linearSampler: linear, spreadInfo: spreadX[level] }
-        }),
-        blurY: effect(instance, LAYER_BLUR_SHADER, {
-          label: `aero-shards-depth-y-${level}-${index}`,
-          set: { source: group.temp, linearSampler: linear, spreadInfo: spreadY[level] }
-        }),
-        sharp: effect(instance, COMPOSITE_SHADER, {
-          label: `aero-shards-sharp-${level}-${index}`,
-          blend: 'premultiplied',
-          set: { source: group.shaded, linearSampler: linear, mixInfo: mixParams[level] }
-        }),
-        soft: effect(instance, COMPOSITE_SHADER, {
-          label: `aero-shards-soft-${level}-${index}`,
-          blend: 'premultiplied',
-          set: { source: group.blurred, linearSampler: linear, mixInfo: mixParams[level] }
-        })
-      }))
-    );
+    const ensureMarkers = (needed: number) => {
+      if (needed <= markerCapacity && markerBuffer) return;
+      markerCapacity = Math.max(needed, 512);
+      markerData = new Float32Array(markerCapacity * MARKER_FLOATS);
+      markerBuffer = storage(instance, markerData.byteLength, 'read');
+      markerDraw.set({ scene: frameParams, markers: markerBuffer });
+    };
+    ensureMarkers(512);
     let capacity = 0;
-    let shardBuffer = null;
+    let shardBuffer: ReturnType<typeof storage> | null = null;
     let upload = new Float32Array(0);
     let staging = new Float32Array(0);
     let depths = new Float32Array(0);
-    // 稳定降序基数排序的辅助缓冲（替代原版 O(n²) 插入排序，结果逐元素相同）
-    let sortKeys = new Uint32Array(0);
-    let sortA = new Uint32Array(0);
-    let sortB = new Uint32Array(0);
-    const floatProbe = new Float32Array(1);
-    const uintProbe = new Uint32Array(floatProbe.buffer);
-    const buckets = new Uint32Array(256);
-    const ensureCapacity = needed => {
+    const ensureCapacity = (needed: number) => {
       if (needed <= capacity && shardBuffer) return;
       capacity = Math.max(needed, 256);
       upload = new Float32Array(capacity * FLOATS);
       staging = new Float32Array(capacity * FLOATS);
       depths = new Float32Array(capacity);
-      sortKeys = new Uint32Array(capacity);
-      sortA = new Uint32Array(capacity);
-      sortB = new Uint32Array(capacity);
       shardBuffer = storage(instance, upload.byteLength, 'read');
-      DEPTHS.forEach((_, level) => {
-        shardSolid[level].set({ scene: frameParams, shards: shardBuffer, layerInfo: layerParams[level] });
-        shardEdge[level].set({ scene: frameParams, shards: shardBuffer, layerInfo: layerParams[level] });
+      groups.forEach((_, index) => {
+        solids[index].set({ scene: frameParams, shards: shardBuffer, layerInfo: params[index] });
+        edges[index].set({ scene: frameParams, shards: shardBuffer, layerInfo: params[index] });
       });
     };
-    ensureCapacity(settingsRef.value.count);
+    ensureCapacity(settings.value.count);
 
     const passes = levels.map((level, index) => {
       const source = index === 0 ? scene : levels[index - 1].main;
@@ -1307,58 +1298,102 @@ onMounted(() => {
         downParams,
         horizontalParams,
         verticalParams,
-        down: effect(instance, index === 0 ? PREFILTER_SHADER : DOWNSAMPLE_SHADER, {
-          label: `aero-shards-down-${index}`,
-          set: { source, linearSampler: linear, bloom: downParams }
-        }),
-        horizontal: effect(instance, BLUR_SHADER, {
-          label: `aero-shards-blur-x-${index}`,
-          set: { source: level.main, linearSampler: linear, bloom: horizontalParams }
-        }),
-        vertical: effect(instance, BLUR_SHADER, {
-          label: `aero-shards-blur-y-${index}`,
-          set: { source: level.spare, linearSampler: linear, bloom: verticalParams }
-        })
+        down: prepare(
+          draw(instance, {
+            shader: index === 0 ? PREFILTER_SHADER : DOWNSAMPLE_SHADER,
+            label: `aero-shards-down-${index}`,
+            set: { source, linearSampler: linear, bloom: downParams }
+          }),
+          level.main
+        ),
+        horizontal: prepare(
+          draw(instance, {
+            shader: BLUR_SHADER,
+            label: `aero-shards-blur-x-${index}`,
+            set: { source: level.main, linearSampler: linear, bloom: horizontalParams }
+          }),
+          level.spare
+        ),
+        vertical: prepare(
+          draw(instance, {
+            shader: BLUR_SHADER,
+            label: `aero-shards-blur-y-${index}`,
+            set: { source: level.spare, linearSampler: linear, bloom: verticalParams }
+          }),
+          level.main
+        )
       };
     });
     const finishParams = uniforms(instance, { info: [0, 0, 0, 1], paper: [0, 0, 0, 0], mode: [0, 0, 0, 0] });
-    // 着色器固定采样 4 级 bloom：档位少建的那几级绑到 1x1 空 target（每帧清 0），
-    // 这样 FINISH_SHADER 一个字都不用改，缺级贡献自然为 0。
-    const bloomBlank = target(instance, { size: [1, 1], format: 'rgba16float' });
-    const bloomMain = index => (levels[index] ?? { main: bloomBlank }).main;
-    const finish = effect(instance, FINISH_SHADER, {
-      label: 'aero-shards-finish',
-      set: {
-        sceneTexture: scene,
-        linearSampler: linear,
-        bloom0: bloomMain(0),
-        bloom1: bloomMain(1),
-        bloom2: bloomMain(2),
-        bloom3: bloomMain(3),
-        finish: finishParams
-      }
-    });
-    await Promise.all([
-      ...shardSolid.map(item => item.compile(groups[0].layer)),
-      ...shardEdge.map(item => item.compile(groups[0].layer)),
-      ...layerPasses.flatMap(list =>
-        list.flatMap((item, index) => [
-          item.shadow.compile(groups[index].shaded),
-          item.blurX.compile(groups[index].temp),
-          item.blurY.compile(groups[index].blurred),
-          item.sharp.compile(scene),
-          item.soft.compile(scene)
-        ])
-      ),
-      markerDraw.compile(scene),
-      finish.compile({ colors: [format] }),
-      ...passes.flatMap((pass, index) => [
-        pass.down.compile(levels[index].main),
-        pass.horizontal.compile(levels[index].spare),
-        pass.vertical.compile(levels[index].main)
-      ])
-    ]);
+    const finish = prepare(
+      draw(instance, {
+        shader: FINISH_SHADER,
+        label: 'aero-shards-finish',
+        set: {
+          sceneTexture: scene,
+          linearSampler: linear,
+          // finish 的 shader 固定采样 4 张 bloom 纹理，下标按实际级数夹紧，
+          // 这样 BLOOM_LEVELS 取任何值都不会越界（最多是后两级复用同一张）。
+          bloom0: levels[0].main,
+          bloom1: levels[Math.min(1, levels.length - 1)].main,
+          bloom2: levels[Math.min(2, levels.length - 1)].main,
+          bloom3: levels[Math.min(3, levels.length - 1)].main,
+          finish: finishParams
+        }
+      }),
+      { colors: [format] }
+    );
+    await breathe();
     if (disposed) return;
+    const spreadX = DEPTHS.map(() => uniforms(instance, { texel: [0, 0, 0, 0] }));
+    const spreadY = DEPTHS.map(() => uniforms(instance, { texel: [0, 0, 0, 0] }));
+    const mixParams = DEPTHS.map(() => uniforms(instance, { info: [1, 0, 0, 0] }));
+    const layerPasses: Record<'blurX' | 'blurY' | 'sharp' | 'soft', Pass>[][] = [];
+    for (let level = 0; level < LEVELS; level += 1) {
+      layerPasses.push(
+        groups.map((group, index) => ({
+          blurX: prepare(
+            draw(instance, {
+              shader: LAYER_BLUR_SHADER,
+              label: `aero-shards-depth-x-${level}-${index}`,
+              set: { source: group.shaded, linearSampler: linear, spreadInfo: spreadX[level] }
+            }),
+            group.temp
+          ),
+          blurY: prepare(
+            draw(instance, {
+              shader: LAYER_BLUR_SHADER,
+              label: `aero-shards-depth-y-${level}-${index}`,
+              set: { source: group.temp, linearSampler: linear, spreadInfo: spreadY[level] }
+            }),
+            group.blurred
+          ),
+          sharp: prepare(
+            draw(instance, {
+              shader: COMPOSITE_SHADER,
+              label: `aero-shards-sharp-${level}-${index}`,
+              blend: 'premultiplied',
+              set: { source: group.shaded, linearSampler: linear, mixInfo: mixParams[level] }
+            }),
+            scene
+          ),
+          soft: prepare(
+            draw(instance, {
+              shader: COMPOSITE_SHADER,
+              label: `aero-shards-soft-${level}-${index}`,
+              blend: 'premultiplied',
+              set: { source: group.blurred, linearSampler: linear, mixInfo: mixParams[level] }
+            }),
+            scene
+          )
+        }))
+      );
+      await breathe();
+      if (disposed) return;
+    }
+    await Promise.all(pending);
+    if (disposed) return;
+    channel.port1.close();
 
     const paths = Array.from({ length: LEVELS }, () => ({
       position: new Float32Array(SAMPLES * 3),
@@ -1383,10 +1418,10 @@ onMounted(() => {
       twist: 0,
       drift: 0,
       introAt: -1,
-      weights: PLACEMENTS.map((_, index) => (index === settingsRef.value.placement ? 1 : 0)),
+      weights: PLACEMENTS.map((_, index): number => (index === settings.value.placement ? 1 : 0)),
       weightVelocity: [0, 0, 0, 0],
-      shards: createShards(settingsRef.value.count, 1337),
-      order: [],
+      shards: createShards(settings.value.count, 1337),
+      order: [] as number[],
       pointer: [0.5, 0.5],
       inside: false,
       presence: 0,
@@ -1395,21 +1430,21 @@ onMounted(() => {
       yawVelocity: 0,
       pitchVelocity: 0,
       pressAt: -1,
-      pressPoint: null,
+      pressPoint: null as number[] | null,
       holding: false,
       hold: 0,
       reach: 0,
       gatherCenter: [0, 0, 0],
-      rings: [],
+      rings: [] as Ring[],
       markerDrift: 0,
       markerTarget: '',
       markerTotal: 0,
-      targets: new Map(),
+      targets: new Map<string, number>(),
       quiet: 0,
-      seen: null
+      seen: null as Settings | null
     };
 
-    const buildPaths = aspect => {
+    const buildPaths = (aspect: number) => {
       const closed = state.weights[3] > 0.999;
       const key = `${aspect.toFixed(4)}|${state.weights.map(w => w.toFixed(4)).join(',')}`;
       if (key === pathKey) return closed;
@@ -1504,9 +1539,7 @@ onMounted(() => {
         level.main.resize(levelSize(index));
         level.spare.resize(levelSize(index));
       });
-      layerPasses.forEach(list =>
-        list.forEach((item, index) => item.shadow.set({ depthMap: groups[index].layer.depth }))
-      );
+      groups.forEach((group, index) => shadows[index].set({ depthMap: group.layer.depth }));
       state.quiet = 0;
     };
     const sizes = new ResizeObserver(resize);
@@ -1515,7 +1548,7 @@ onMounted(() => {
 
     const cam = { eye: [0, 0, CAMERA], forward: [0, 0, -1], right: [1, 0, 0], up: [0, 1, 0], focal: 1 };
 
-    const updateCamera = s => {
+    const updateCamera = (s: Settings) => {
       const cy = Math.cos(state.yaw);
       const sy = Math.sin(state.yaw);
       const cp = Math.cos(state.pitch);
@@ -1537,7 +1570,7 @@ onMounted(() => {
     };
 
     const ray = [0, 0, 1];
-    const rayAt = (px, py) => {
+    const rayAt = (px: number, py: number) => {
       const x = (px - 0.5) * output.size[0];
       const y = (0.5 - py) * output.size[1];
       ray[0] = cam.forward[0] * cam.focal + cam.right[0] * x + cam.up[0] * y;
@@ -1550,7 +1583,7 @@ onMounted(() => {
       return ray;
     };
 
-    const simulate = (s, dt, reduced) => {
+    const simulate = (s: Settings, dt: number, reduced: boolean) => {
       const aspect = output.size[0] / Math.max(output.size[1], 1);
       const closed = buildPaths(aspect);
       const introOn = s.intro && !reduced;
@@ -1565,8 +1598,7 @@ onMounted(() => {
         ry = ray[1];
         rz = ray[2];
       }
-      // 物理子步上限 2：30fps 下 dt≈0.033 原版会拆 4 步，弹簧/阻尼都是平滑系统，2 步观感无差
-      const steps = Math.min(2, Math.max(1, Math.ceil(dt / (1 / 120))));
+      const steps = Math.max(1, Math.ceil(dt / (1 / 120)));
       const h = dt / Math.max(steps, 1);
       const halfHeight = output.size[1] * 0.5;
       const rings = state.rings.map(ring => {
@@ -1578,7 +1610,7 @@ onMounted(() => {
           strength: (1 - Math.exp(-ring.age / 0.06)) * (1 - life) * (1 - life)
         };
       });
-      const screenOf = (x, y, z, out) => {
+      const screenOf = (x: number, y: number, z: number, out: number[]) => {
         const ex = x - cam.eye[0];
         const ey = y - cam.eye[1];
         const ez = z - cam.eye[2];
@@ -1587,7 +1619,7 @@ onMounted(() => {
         out[1] = ((ex * cam.up[0] + ey * cam.up[1] + ez * cam.up[2]) * cam.focal) / depth / halfHeight;
         return depth;
       };
-      const ringBand = (sx, sy, level) => {
+      const ringBand = (sx: number, sy: number, level: number) => {
         let total = 0;
         for (const ring of rings) {
           const radius = Math.max(0, ring.age - level * 0.07) * 2.3;
@@ -1620,7 +1652,7 @@ onMounted(() => {
         const i0 = Math.floor(f);
         const i1 = Math.min(i0 + 1, SAMPLES - 1);
         const t = f - i0;
-        const at = (array, c) => array[i0 * 3 + c] + (array[i1 * 3 + c] - array[i0 * 3 + c]) * t;
+        const at = (array: Float32Array, c: number) => array[i0 * 3 + c] + (array[i1 * 3 + c] - array[i0 * 3 + c]) * t;
         const cx = at(path.position, 0);
         const cy = at(path.position, 1);
         const cz = at(path.position, 2);
@@ -1643,8 +1675,7 @@ onMounted(() => {
         const by = ly0 * ca - ay0 * sa;
         const bz = lz0 * ca - az0 * sa;
         const depthScale = DEPTHS[level] / CAMERA;
-        const width =
-          s.spread * (0.15 + 0.035 * DEPTHS[level]) * (0.8 + 0.3 * Math.sin(s0 * TAU * 1.3 + level * 0.8));
+        const width = s.spread * (0.15 + 0.035 * DEPTHS[level]) * (0.8 + 0.3 * Math.sin(s0 * TAU * 1.3 + level * 0.8));
         const lane = shard.lane * width;
         const layer = shard.layer * 0.012 * depthScale;
         const taper = closed ? 1 : smoother(s0 / 0.12) * smoother((1 - s0) / 0.12);
@@ -1945,116 +1976,24 @@ onMounted(() => {
       state.markerTotal = markerTotal;
     };
 
-    /**
-     * 原版对 depths 做降序插入排序：O(n²)，1100 个碎片最坏约 60 万次比较。
-     * 换成稳定降序基数排序：深度(float32) 映射成单调 uint32 键，4 趟 8 位桶。
-     * 稳定性保证结果与插入排序逐元素等价（降序，且深度完全相同的碎片保持原索引顺序），
-     * 混合顺序不变，画面一个像素都不变。
-     */
-    const sortOrder = (keys, count) => {
-      for (let i = 0; i < count; i += 1) {
-        floatProbe[0] = keys[i];
-        const bits = uintProbe[0];
-        // 负数按位取反、正数置最高位：把 IEEE754 排成单调递增的整数序
-        sortKeys[i] = (bits & 0x80000000) !== 0 ? ~bits >>> 0 : (bits | 0x80000000) >>> 0;
-        sortA[i] = i;
-      }
-      let src = sortA;
-      let dst = sortB;
-      for (let shift = 0; shift < 32; shift += 8) {
-        buckets.fill(0);
-        for (let i = 0; i < count; i += 1) buckets[(sortKeys[src[i]] >>> shift) & 0xff] += 1;
-        // 桶从大到小发牌 = 降序；同桶内保持输入顺序 = 稳定
-        let start = 0;
-        for (let bucket = 255; bucket >= 0; bucket -= 1) {
-          const size = buckets[bucket];
-          buckets[bucket] = start;
-          start += size;
-        }
-        for (let i = 0; i < count; i += 1) {
-          const value = src[i];
-          dst[buckets[(sortKeys[value] >>> shift) & 0xff]++] = value;
-        }
-        const swap = src;
-        src = dst;
-        dst = swap;
-      }
-      const out = state.order;
-      out.length = count;
-      for (let i = 0; i < count; i += 1) out[i] = src[i];
-      return out;
-    };
-
-    /**
-     * 自适应 dpr 的三段式：探测 → 上探 → 复查。只在 fps=0（不限帧）时启用——
-     * 有人为限帧时帧间隔被人为拉长，测出来的"余量"是假的。
-     *
-     * 采样口径：
-     *   - 计时用 rAF 回调的 now 与上一帧的差（同一时基），dt 已被 Math.min(…, 0.05) 截断，天然削掉大毛刺；
-     *   - 前 20 帧整段丢弃：首帧 dt=0、vgpu 首次 frame() 的管线编译/绑定分配都落在这一段；
-     *   - 累计 90 个样本（60Hz≈1.5s、144Hz≈0.6s）后取**中位数**而不是平均，偶发 GC 抖动不会拉偏结论；
-     *   - 判定用绝对帧时间：≤8ms 说明还有大把余量 → 上探 1.5；≤12ms → 上探 1.25；否则老实待在 1.0。
-     */
-    const medianOf = values => {
-      const sorted = values.slice().sort((a, b) => a - b);
-      return sorted[sorted.length >> 1] || 0;
-    };
-    const setDprCap = cap => {
-      adaptiveDpr = cap;
-      // 换 dpr 只走 resize 这条既有路径：output/scene/group/level 全按新尺寸重建，
-      // depth texture 换了之后 resize() 里本来就会重绑 shadow 的 depthMap
-      resize();
-      state.quiet = 0;
-    };
-    const finishProbe = () => {
-      probeActive = false;
-      probeBase = medianOf(probeSamples);
-      probeSamples.length = 0;
-      if (probeBase <= 8) setDprCap(1.5);
-      else if (probeBase <= 12) setDprCap(1.25);
-      else setDprCap(1);
-      // 只有上探过才需要复查；原地待在 1.0 没什么可回退的
-      if (adaptiveDpr > 1) {
-        recheckActive = true;
-        recheckSkip = 30;
-        recheckSamples.length = 0;
-      }
-    };
-    const sampleAdaptiveDpr = (dt, s) => {
-      if (s.fps > 0) return;
-      const ms = dt * 1000;
-      if (ms <= 0) return;
-      if (probeActive) {
-        if (probeSkip > 0) {
-          probeSkip -= 1;
-          return;
-        }
-        probeSamples.push(ms);
-        if (probeSamples.length >= 90) finishProbe();
-        return;
-      }
-      if (!recheckActive) return;
-      if (recheckSkip > 0) {
-        recheckSkip -= 1;
-        return;
-      }
-      recheckSamples.push(ms);
-      if (recheckSamples.length < 90) return;
-      recheckActive = false;
-      const after = medianOf(recheckSamples);
-      recheckSamples.length = 0;
-      // 上探后帧时间明显变差（超过 12ms 且比探测时差 1.4 倍以上）→ 退回 1.0 并锁定，不再尝试
-      if (after > Math.max(12, probeBase * 1.4)) setDprCap(1);
-    };
-
-    const render = (s, dt, reduced) => {
+    const render = (s: Settings, dt: number, reduced: boolean) => {
       updateCamera(s);
       const shards = state.shards;
       ensureCapacity(shards.length);
       simulate(s, dt, reduced);
       if (state.order.length !== shards.length) state.order = shards.map((_, index) => index);
+      const order = state.order;
       for (let i = 0; i < shards.length; i += 1) depths[i] += shards[i].level * 100;
-      const order = sortOrder(depths, shards.length);
+      for (let i = 1; i < order.length; i += 1) {
+        const value = order[i];
+        const key = depths[value];
+        let j = i - 1;
+        while (j >= 0 && depths[order[j]] < key) {
+          order[j + 1] = order[j];
+          j -= 1;
+        }
+        order[j + 1] = value;
+      }
       const counts = [0, 0, 0, 0, 0];
       for (let slot = 0; slot < order.length; slot += 1) {
         const from = order[slot] * FLOATS;
@@ -2104,20 +2043,17 @@ onMounted(() => {
       const cap = output.size[1] * 0.02;
       const plan = DEPTHS.map((depth, level) => {
         const sigma = Math.min(coc * Math.abs(1 - SHARD_FOCUS / depth), cap);
-        // 单层档只有一组 target：groupIndex 必须夹到现有组，景深模糊（soft）也随之不启用，
-        // 否则会为了 blur 在单层里铺两张全尺寸 temp，比省下来的还贵
-        const groupIndex = groups.length > 1 && sigma >= 2.2 ? 1 : 0;
+        const groupIndex = sigma >= 2.2 ? 1 : 0;
         const group = groups[groupIndex];
-        // 单层档默认不做景深模糊（要多铺两张全尺寸 temp），depth-blur 打开才启用
-        const soft = sigma >= 0.45 && (groups.length > 1 || s.depthBlur);
+        const soft = sigma >= 0.45;
         if (soft && !group.softReady) {
           group.softReady = true;
           group.temp.resize(groupSize(group.scale));
           group.blurred.resize(groupSize(group.scale));
         }
         const size = group.layer.size;
-        layerParams[level].set({
-          view: [size[0], size[1], cam.focal * (size[0] / output.size[0]), level],
+        params[groupIndex].set({
+          view: [size[0], size[1], cam.focal * (size[0] / output.size[0]), 0],
           look: [s.lightMode ? 0.5 : 0.7, 0, 0, 0]
         });
         const local = sigma * group.scale;
@@ -2126,7 +2062,7 @@ onMounted(() => {
         mixParams[level].set({ info: [FADE[level], 0, 0, 0] });
         const step = Math.max(0.6, 1.4 * (size[0] / Math.max(container.clientWidth, 1)));
         const shadowStrength = s.material === MATERIALS.glass ? 0 : s.lightMode ? 0.32 : 0.62;
-        shadeParams[level].set({ info: [step * 0.55, step * 0.85, shadowStrength, 0], more: [0.00045, 0, 0, 0] });
+        shades[groupIndex].set({ info: [step * 0.55, step * 0.85, shadowStrength, 0], more: [0.00045, 0, 0, 0] });
         return { group, groupIndex, soft };
       });
 
@@ -2136,10 +2072,10 @@ onMounted(() => {
           const steps = layerPasses[level][groupIndex];
           if (counts[level] > 0) {
             current.pass({ target: group.layer, clear: [0, 0, 0, 0], clearDepth: 1 }, pass => {
-              pass.draw(shardSolid[level], { instances: counts[level], firstInstance: starts[level] });
-              pass.draw(shardEdge[level], { instances: counts[level], firstInstance: starts[level] });
+              pass.draw(solids[groupIndex], { instances: counts[level], firstInstance: starts[level] });
+              pass.draw(edges[groupIndex], { instances: counts[level], firstInstance: starts[level] });
             });
-            current.pass({ target: group.shaded, clear: [0, 0, 0, 0] }, pass => pass.draw(steps.shadow));
+            current.pass({ target: group.shaded, clear: [0, 0, 0, 0] }, pass => pass.draw(shadows[groupIndex]));
             if (soft) {
               current.pass({ target: group.temp, clear: [0, 0, 0, 0] }, pass => pass.draw(steps.blurX));
               current.pass({ target: group.blurred, clear: [0, 0, 0, 0] }, pass => pass.draw(steps.blurY));
@@ -2162,48 +2098,19 @@ onMounted(() => {
           current.pass({ target: level.spare, clear: [0, 0, 0, 0] }, p => p.draw(pass.horizontal));
           current.pass({ target: level.main, clear: [0, 0, 0, 0] }, p => p.draw(pass.vertical));
         });
-        if (levels.length < BLOOM_LEVELS) {
-          // 空 bloom 级每帧清一次（1x1，成本约等于 0），保证它对 finish 的贡献恒为 0
-          current.pass({ target: bloomBlank, clear: [0, 0, 0, 0] }, () => {});
-        }
         current.pass({ target: output, clear: [0, 0, 0, 0] }, pass => pass.draw(finish));
       });
     };
 
-    // 停帧：props.paused 或系统要求少动效时不再续帧，画面停在最后一帧（原版是每帧无条件续帧）
-    const frozen = () => settingsRef.value.paused || prefersReduced();
-
-    // 停帧后只能靠事件唤醒：取消 paused、或系统少动效偏好变化时补一帧
-    wake = () => {
-      if (!disposed && raf === 0 && !frozen()) raf = requestAnimationFrame(tick);
-    };
-    const motionQuery = window.matchMedia?.('(prefers-reduced-motion: reduce)');
-    motionQuery?.addEventListener?.('change', wake);
-    cleanups.push(() => motionQuery?.removeEventListener?.('change', wake));
-
-    const tick = now => {
-      raf = 0;
-      frameOnce(now);
-      if (!frozen()) raf = requestAnimationFrame(tick);
-    };
-
-    const frameOnce = now => {
+    const tick = (now: number) => {
+      raf = requestAnimationFrame(tick);
       if (!state.visible || document.hidden) {
         state.last = now;
         return;
       }
-      // 交互让路：用户正在操作页面时整帧跳过 —— 不模拟、不上传、不渲染，主线程和 GPU 都让出去
-      if (interacting) {
-        state.last = now;
-        return;
-      }
-      const s = settingsRef.value;
-      // 帧率上限：按真实帧间隔节流，没到预算就整帧跳过（不模拟、不上传、不渲染），
-      // 但 rAF 链照常续着，所以恢复时能立刻回到目标帧率。dt 仍按真实间隔算，动画速度不变。
-      if (s.fps > 0 && state.last && now - state.last < 1000 / s.fps - 1) return;
+      const s = settings.value;
       const dt = state.last ? Math.min((now - state.last) / 1000, 0.05) : 0;
       state.last = now;
-      sampleAdaptiveDpr(dt, s);
       const reduced = prefersReduced();
       state.clock += dt;
       if (state.introAt < 0) state.introAt = state.clock;
@@ -2249,13 +2156,7 @@ onMounted(() => {
         Math.abs(targetYaw - state.yaw) + Math.abs(targetPitch - state.pitch) > 1e-4 ||
         Math.abs(state.yawVelocity) + Math.abs(state.pitchVelocity) > 1e-4;
 
-      if (
-        state.pressAt >= 0 &&
-        state.pressPoint &&
-        s.holdToGather &&
-        !reduced &&
-        state.clock - state.pressAt > 0.18
-      ) {
+      if (state.pressAt >= 0 && state.pressPoint && s.holdToGather && !reduced && state.clock - state.pressAt > 0.18) {
         if (!state.holding) {
           state.holding = true;
           updateCamera(s);
@@ -2308,7 +2209,7 @@ onMounted(() => {
       render(s, dt, reduced);
     };
 
-    const local = event => {
+    const local = (event: PointerEvent) => {
       const rect = container.getBoundingClientRect();
       return {
         point: [
@@ -2323,7 +2224,7 @@ onMounted(() => {
       };
     };
 
-    const onMove = event => {
+    const onMove = (event: PointerEvent) => {
       const hit = local(event);
       state.inside = hit.inside;
       if (hit.inside) state.pointer = hit.point;
@@ -2333,14 +2234,14 @@ onMounted(() => {
       state.inside = false;
     };
 
-    const onInteractive = event =>
-      event.target instanceof Element &&
-      !!event.target.closest('a, button, input, textarea, select, label, [role="button"]');
-
-    const onDown = event => {
-      const s = settingsRef.value;
+    const onDown = (event: PointerEvent) => {
+      const s = settings.value;
       if (event.button !== 0 || prefersReduced() || !s.mouseInteraction) return;
-      if (onInteractive(event)) return;
+      if (
+        event.target instanceof Element &&
+        event.target.closest('a, button, input, textarea, select, label, [role="button"]')
+      )
+        return;
       const hit = local(event);
       if (!hit.inside) return;
       state.pointer = hit.point;
@@ -2349,7 +2250,7 @@ onMounted(() => {
     };
 
     const onUp = () => {
-      const s = settingsRef.value;
+      const s = settings.value;
       if (state.pressAt < 0) return;
       if (!state.holding && s.pulseOnClick && state.pressPoint) {
         const aspect = output.size[0] / Math.max(output.size[1], 1);
@@ -2369,52 +2270,6 @@ onMounted(() => {
       state.holding = false;
     };
 
-    // ── 交互让路 ──
-    // 用户滚动/滚轮/触屏滑/按键/按下指针时，背景连模拟带渲染全部停摆（比降帧彻底：一帧都不占），
-    // 停手 250ms 后恢复并立刻补一帧。全部 passive，scroll 用 capture 才能捕获内部滚动容器。
-    // 故意不监听 pointermove：背景要跟随鼠标，挪一下就停会显得僵死。
-    const YIELD_HOLD = 250;
-    const YIELD_POLL = 50;
-    let interacting = false;
-    let lastInteract = 0;
-    let yieldTimer = 0;
-    const yieldToUser = event => {
-      /* 点在这块背景自己身上，是要它响应（冲击波 / 按住蓄力），不是"用户在操作别处"。
-       * 一次 pointerdown 就让路 250ms：rAF 链还转，但整帧被跳过（不模拟、不上传、不渲染），
-       * 冲击波要等让路结束才出现，所以点下去第一下永远是空的。
-       * 判定用坐标矩形而不是 event.target —— 背景上方可能压着透明的文字列，命中不落在 canvas 上。 */
-      if (event?.type === 'pointerdown' && !onInteractive(event) && local(event).inside) return;
-      lastInteract = performance.now();
-      if (interacting) return; // 已经在让路，只刷新时间戳，不重建定时器
-      interacting = true;
-      if (yieldTimer) return; // 同一时刻只有一个定时器（不做 clearTimeout+setTimeout 抖动）
-      const settle = () => {
-        if (performance.now() - lastInteract < YIELD_HOLD) {
-          yieldTimer = setTimeout(settle, YIELD_POLL);
-          return;
-        }
-        yieldTimer = 0;
-        interacting = false;
-        wake?.(); // 立刻补一帧，不等下一个 rAF 空转
-      };
-      yieldTimer = setTimeout(settle, YIELD_HOLD);
-    };
-    window.addEventListener('scroll', yieldToUser, { passive: true, capture: true });
-    window.addEventListener('wheel', yieldToUser, { passive: true });
-    window.addEventListener('touchmove', yieldToUser, { passive: true });
-    window.addEventListener('keydown', yieldToUser, { passive: true });
-    window.addEventListener('pointerdown', yieldToUser, { passive: true });
-    cleanups.push(() => {
-      window.removeEventListener('scroll', yieldToUser, { capture: true });
-      window.removeEventListener('wheel', yieldToUser);
-      window.removeEventListener('touchmove', yieldToUser);
-      window.removeEventListener('keydown', yieldToUser);
-      window.removeEventListener('pointerdown', yieldToUser);
-      if (yieldTimer) clearTimeout(yieldTimer);
-      yieldTimer = 0;
-      interacting = false;
-    });
-
     window.addEventListener('pointermove', onMove, { passive: true });
     window.addEventListener('pointerdown', onDown);
     window.addEventListener('pointerup', onUp);
@@ -2430,46 +2285,38 @@ onMounted(() => {
 
     const visibility = new IntersectionObserver(entries => {
       state.visible = entries.some(entry => entry.isIntersecting);
-      // 停帧状态下循环已经退出：进场/回到可视区必须把它叫回来，否则首帧被 visible=false 拦掉后永不渲染
-      if (state.visible) wake?.();
     });
     visibility.observe(container);
     cleanups.push(() => visibility.disconnect());
-
-    // 标签页切回前台同理（隐藏期间不出帧，回来后补上）
-    const onVisible = () => {
-      if (!document.hidden) wake?.();
-    };
-    document.addEventListener('visibilitychange', onVisible);
-    cleanups.push(() => document.removeEventListener('visibilitychange', onVisible));
     raf = requestAnimationFrame(tick);
   };
 
-  // 卸载：先停帧，再摘所有监听/观察器，最后销毁 GPU 侧资源，顺序不能反
-  teardown = () => {
+  start().catch(fail);
+
+  return () => {
     disposed = true;
     cancelAnimationFrame(raf);
     cleanups.forEach(cleanup => cleanup());
     gpu?.dispose();
     canvas.remove();
-    wake = null;
   };
+};
 
-  start().catch(fail);
+onMounted(() => {
+  teardown = setup();
 });
 
-onUnmounted(() => {
+onBeforeUnmount(() => {
   teardown?.();
-  teardown = null;
+  teardown = undefined;
 });
 </script>
 
 <template>
-  <div ref="containerRef" :class="ROOT" />
+  <div ref="containerRef" :class="[ROOT, className]" :style="style" />
 </template>
 
-<style scoped>
-/* 与原版 AeroShards.css 等价 */
+<style>
 .aero-shards {
   position: relative;
   width: 100%;
@@ -2477,8 +2324,7 @@ onUnmounted(() => {
   overflow: hidden;
 }
 
-/* canvas 是运行时建的，拿不到 scoped 属性，只能下钻 */
-.aero-shards :deep(.aero-shards-canvas) {
+.aero-shards-canvas {
   position: absolute;
   inset: 0;
   display: block;
