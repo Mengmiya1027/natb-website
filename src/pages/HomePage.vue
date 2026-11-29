@@ -9,6 +9,7 @@
  */
 import { computed, defineAsyncComponent, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
+import SpecularButton from '@/components/vue-bits/SpecularButton.vue'
 import TechText from '@/components/vue-bits/TechText.vue'
 /* WebThreads 是 AeroShards 的兜底分支（模板里的 v-else）：只有 WebGPU 方案
  * 不可用时才渲染，却因静态 import 把整个 ogl 拖进了首屏主包。改成异步，
@@ -24,6 +25,13 @@ import { useUpdateLog } from '@/utils/updateLog'
 import '@/styles/landing.css'
 
 const QQ_URL = 'https://qm.qq.com/q/Cb2vLZtsZ4'
+
+/* 主按钮交给 vue-bits 的 SpecularButton（原生 button，没有 href），
+ * 开新窗口这件事由这里补上，行为与原来的 <a target="_blank"> 一致：
+ * noopener 让新页拿不到 window.opener，noreferrer 顺手不带 referrer。 */
+function openQQ() {
+  window.open(QQ_URL, '_blank', 'noopener,noreferrer')
+}
 const QQ_GROUP = '496522811'
 
 const anim = useAnimationStore()
@@ -299,14 +307,49 @@ onBeforeUnmount(() => {
 
           <div class="hero__actions-glass">
             <div class="hero__actions">
-              <a class="btn btn--primary" :href="QQ_URL" target="_blank" rel="noopener">
+              <!-- 主行动：纯白实心，不挂镜面。白底上那道光只会把边缘拖脏，
+                   也在跟自己的白面抢边界；强度与辉光都归零，线色基色取白，
+                   canvas 画的就全是白色，等于不参与。 -->
+              <SpecularButton
+                size="md"
+                :radius="999"
+                tint="#ffffff"
+                :tint-opacity="1"
+                text-color="#0a0b0e"
+                line-color="#ffffff"
+                base-color="#ffffff"
+                :intensity="0"
+                :idle-intensity="0"
+                :glow="0"
+                :style="{ paddingInline: '18px' }"
+                @click="openQQ"
+              >
                 <i-solar-download-minimalistic-bold width="18" height="18" aria-hidden="true" />
                 <span>获取安装包</span>
-              </a>
-              <button class="btn btn--ghost" type="button" @click="goTab('features')">
-                <i-solar-widget-4-bold width="18" height="18" aria-hidden="true" />
+              </SpecularButton>
+              <!-- 暗玻璃镜片：与主按钮同一套材质，只把 tint 降到 0.06 -->
+              <SpecularButton
+                size="md"
+                :radius="999"
+                tint="#ffffff"
+                :tint-opacity="0.06"
+                text-color="#f2f5ff"
+                line-color="#ffffff"
+                base-color="#525252"
+                :intensity="1"
+                :idle-intensity="0.35"
+                :shine-size="12"
+                :shine-fade="36"
+                :thickness="1.2"
+                :glow="1"
+                follow-mouse
+                :proximity="240"
+                :style="{ paddingInline: '18px' }"
+                @click="goTab('features')"
+              >
+                <i-solar-widget-4-linear width="18" height="18" aria-hidden="true" />
                 <span>查看功能介绍</span>
-              </button>
+              </SpecularButton>
             </div>
           </div>
 
@@ -596,34 +639,14 @@ onBeforeUnmount(() => {
 /* 按钮组自己就是这一片"可点的地方"：父层 .hero__copy 整片 pointer-events: none，
  * 不在这里接回指针，两枚按钮就点不动。
  *
- * 外面这圈壳子是"一枚抬起来的面"，不是玻璃：不做 blur、不做折射，
- * 只留和版本徽章、能力标签同一套语言 —— 5% 白面 + 1px 白描边 + 顶缘一道内高光。
- * 深色 hero 上，这层淡面给出的是一条清晰的边界，把按钮组从背景里托起来；
- * 之前那圈液态玻璃反而只有一圈糊，还盖掉了按钮自己的白描边与硬影。
- *
- * 内距 4：壳子贴着按钮，那一圈只是让按钮不贴边的空气，不是留白。
- *
- * 面必须能读出来：hero 的底色接近 #0a0b0e，平铺 5% 白算下来只比背景亮 3 个色阶，
- * 在屏幕上等于没有。所以这块面走「上亮下暗」的极淡渐变 + 更亮一档的描边 +
- * 顶缘内高光 / 底缘内暗线，四条加起来才有一块能被眼睛抓住的边界。 */
+ * 这一层不画任何表面：两枚按钮各自就是一块镜片（SpecularButton 自带 tint、描边、
+ * 以及跟着指针走的那道边缘反光），外面再套一圈淡面，等于给两枚已经有边的胶囊
+ * 又描了第三个更大的圆 —— 三个圆套一起、三个缝还不一样宽，正是"不得劲"的来源。
+ * 这里只负责位置、内距与入场时机。 */
 .hero__actions-glass {
   display: inline-flex;
   align-items: center;
   pointer-events: auto;
-  padding: var(--sp-50);
-  border: 1px solid rgba(255, 255, 255, 0.26);
-  border-radius: var(--r-full);
-  /* 泛白一档：0.05 的白在这块近黑的底子上等于没有，抬到 0.17 才真的是一块"面" ——
-   * 但也只到"泛白"为止，再往上就要跟里面的白胶囊抢了（壳子永远不能比主按钮亮）。 */
-  background: linear-gradient(
-    180deg,
-    rgba(255, 255, 255, 0.23) 0%,
-    rgba(255, 255, 255, 0.15) 100%
-  );
-  box-shadow:
-    inset 0 1px 0 rgba(255, 255, 255, 0.32),
-    inset 0 -1px 0 rgba(0, 0, 0, 0.38),
-    0 18px 44px -28px rgba(0, 0, 0, 0.9);
 }
 
 /* 两行之间收回到 1em 的行距：容器各占 1.2em，减去这里的 0.2em 正好贴回原来的紧排 */
@@ -697,110 +720,6 @@ onBeforeUnmount(() => {
   align-items: center;
   justify-content: flex-start;
   gap: var(--sp-100);
-}
-
-/* ── Button 组件（Primary / Secondary）
- * 尺寸与间距全部走 token：垂直 4（spacing/50）、水平 8（spacing/75）、
- * 图标与文字之间 8、两枚按钮之间 12、圆角 radius/full、最小高度 40。
- * 表面一律是平的：按钮不许用渐变底，材质感只能来自描边与阴影。
- * 44 → 40 是壳子接手之后才敢收的：外圈那 8px 内距把按钮组整体托到 56 高，
- * 视觉体量没变，按钮自己就不必再撑满触控线（WCAG 目标尺寸仍是 40 × 124）。 */
-.btn {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  gap: var(--sp-75);
-  min-height: 40px;
-  padding: var(--sp-50) var(--sp-75);
-  border: 1px solid transparent;
-  border-radius: var(--r-full);
-  font-family: inherit;
-  /* Button-md：16 / 24 / Semibold */
-  font-size: 16px;
-  line-height: 24px;
-  font-weight: 600;
-  letter-spacing: 0;
-  text-decoration: none;
-  white-space: nowrap;
-  cursor: pointer;
-  transition:
-    background-color 300ms var(--ease),
-    border-color 300ms var(--ease),
-    box-shadow 300ms var(--ease),
-    scale 160ms var(--ease);
-}
-
-.btn svg {
-  display: block;
-  /* 图标比文字浅一档：让字是主体，图标只是注解 */
-  opacity: 0.92;
-}
-
-/* ── State：Hover / Pressed / Focus 三态都在，缺一个就算没做完 ──
- * Hover / Focus 不动位置也不缩放：反馈只靠底色、描边与阴影的深浅。
- * （这里原先连 Pressed 也禁了缩放，理由是"一动就带着玻璃胶囊里的折射一起晃"——
- *  那层玻璃已经撤掉，换成一块不折射的静态壳子，这条禁令跟着作废。） */
-
-.btn:active {
-  /* 按下：时长压短，同时缩到 0.96 —— 手感的"实"就是这一下收缩给的。
-   * 用独立的 scale 属性，不碰 transform：位移以后还要留给别的地方用。
-   * 松手时 :active 不再匹配，scale 按 160ms 的曲线自己回到 1。 */
-  transition-duration: 120ms;
-  scale: 0.96;
-}
-
-.btn:focus-visible {
-  outline: 2px solid rgba(255, 255, 255, 0.9);
-  outline-offset: 3px;
-}
-
-/* ── Primary：Surface/Inverted 纯白，文字 Text/Inverted 近黑 ──
- * 高级感来自"边缘干净 + 两层阴影"：
- *   一圈 1px 内描边把白底从深背景上割出来（否则白块边缘会发虚），
- *   近处 2px 硬影交代它离背景有多近，远处 28px 柔影只交代体量。
- * 之前那两团紫光是错的：彩色投影会让按钮看起来像贴在页面上的贴纸。 */
-.btn--primary {
-  color: #0a0b0e;
-  background: #ffffff;
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.9),
-    inset 0 1px 0 rgba(255, 255, 255, 1),
-    0 1px 2px rgba(0, 0, 0, 0.5),
-    0 10px 28px rgba(0, 0, 0, 0.35);
-}
-
-.btn--primary:hover {
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.95),
-    inset 0 1px 0 #ffffff,
-    0 2px 4px rgba(0, 0, 0, 0.55),
-    0 16px 38px rgba(0, 0, 0, 0.42);
-}
-
-.btn--primary:active {
-  box-shadow:
-    inset 0 0 0 1px rgba(255, 255, 255, 0.8),
-    0 1px 2px rgba(0, 0, 0, 0.45),
-    0 4px 12px rgba(0, 0, 0, 0.3);
-}
-
-/* ── Secondary：透明底 + 四边 1px 描边（Border/Primary 的量级）
- * 它坐在玻璃胶囊里，自己再加一层深色底就是三层材质打架，所以只留边。 */
-.btn--ghost {
-  color: rgba(242, 245, 255, 0.96);
-  background: rgba(255, 255, 255, 0.07);
-  border-color: rgba(255, 255, 255, 0.16);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.08);
-}
-
-.btn--ghost:hover {
-  color: #ffffff;
-  background: rgba(255, 255, 255, 0.08);
-  border-color: rgba(255, 255, 255, 0.26);
-}
-
-.btn--ghost:active {
-  background: rgba(255, 255, 255, 0.12);
 }
 
 /* ============================================================
@@ -954,8 +873,8 @@ onBeforeUnmount(() => {
     margin-top: var(--sp-300);
   }
 
-  .hero__actions .btn {
-    padding: var(--sp-50) var(--sp-75);
+  .hero__actions .specular-button {
+    padding: 10px 20px;
     font-size: 14px;
     line-height: 20px;
   }
@@ -1015,10 +934,6 @@ onBeforeUnmount(() => {
     animation: none !important;
     opacity: 1 !important;
     translate: none !important;
-  }
-
-  .btn {
-    transition: background-color 300ms var(--ease);
   }
 }
 </style>
