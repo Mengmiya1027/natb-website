@@ -4,7 +4,7 @@
  * 管理权看的是「这个人在这仓库里是什么角色」，不看用什么方式登录。
  */
 import { DEFAULT_PROXY_BASE } from '@/config/github'
-import { getProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, errorText } from '@/api/github'
+import { effectiveProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, errorText } from '@/api/github'
 import { getQqToken } from '@/api/qqAuth'
 
 async function request(path, { method = 'GET', body } = {}) {
@@ -12,7 +12,8 @@ async function request(path, { method = 'GET', body } = {}) {
   const ghToken = getToken()
   const token = ghToken || getQqToken()
   if (!token) throw new Error('需要先登录才能管理用户')
-  const root = (getProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
+  // 管理接口只有中转提供；直连模式下回落到默认节点
+  const root = (effectiveProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
   if (!root) throw new Error('没有配置中转地址')
   const res = await fetch(root + path, {
     method,

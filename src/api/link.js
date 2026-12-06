@@ -6,7 +6,7 @@
  * 不算数：公用电脑上前一个人登录的 GitHub 还留在浏览器里，拿它绑定等于冒名。
  */
 import { DEFAULT_PROXY_BASE } from '@/config/github'
-import { getProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, errorText } from '@/api/github'
+import { effectiveProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, errorText } from '@/api/github'
 import { getQqToken } from '@/api/qqAuth'
 
 export class LinkError extends Error {
@@ -19,7 +19,8 @@ export class LinkError extends Error {
 }
 
 function base() {
-  const configured = getProxyBase()
+  // 绑定接口只有中转提供
+  const configured = effectiveProxyBase()
   return (configured || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
 }
 

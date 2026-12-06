@@ -4,7 +4,7 @@
  */
 import { DEFAULT_PROXY_BASE } from '@/config/github'
 import {
-  getProxyBase,
+  effectiveProxyBase,
   clearApiCache,
   isCredentialInvalid,
   notifyCredentialExpired,
@@ -14,7 +14,8 @@ import {
 import { QqAuthError, getQqToken } from '@/api/qqAuth'
 
 function base() {
-  return (getProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
+  // QQ 通道永远走中转：直连模式下也回落到默认节点，否则登录与写入直接断掉
+  return (effectiveProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
 }
 
 async function request(path, { method = 'POST', body } = {}) {

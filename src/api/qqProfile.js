@@ -5,11 +5,12 @@
  * 所以每次渲染前都要按 sub 批量换一次，改昵称后老帖子会跟着变。
  */
 import { DEFAULT_PROXY_BASE } from '@/config/github'
-import { getProxyBase } from '@/api/github'
+import { effectiveProxyBase } from '@/api/github'
 import { getQqToken } from '@/api/qqAuth'
 
 function base() {
-  const configured = getProxyBase()
+  // QQ 头像代理必须经中转；直连模式下回落到默认节点
+  const configured = effectiveProxyBase()
   return (configured || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
 }
 

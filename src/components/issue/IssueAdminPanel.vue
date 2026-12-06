@@ -20,7 +20,6 @@ import { ISSUE_REPO_FULL, ISSUE_REPO_URL } from '@/config/github'
 import { Button } from '@/components/ui/button'
 import { Badge } from '@/components/ui/badge'
 import { Checkbox } from '@/components/ui/checkbox'
-import { Separator } from '@/components/ui/separator'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import { Dialog, DialogContent, DialogDescription, DialogTitle } from '@/components/ui/dialog'
 import {
@@ -147,6 +146,17 @@ const issuesError = ref('')
 const selectedNumbers = ref([])
 const batchLabel = ref('')
 
+/**
+ * 列表取哪个状态的 issue。
+ * 「批量重开」只有在已关闭的 issue 上才有意义，只拉 open 的话这个按钮永远无事可做。
+ */
+const issuesState = ref('open')
+const issuesScopeHint = computed(() => {
+  if (issuesState.value === 'closed') return '只列前 100 条已关闭 issue'
+  if (issuesState.value === 'all') return '只取最近的 100 条 issue'
+  return '只列前 100 条未关闭 issue'
+})
+
 const BATCH_KINDS = { close: '批量关闭', reopen: '批量重开', label: '批量加标签' }
 const batch = ref({ running: false, label: '', done: 0, total: 0 })
 const batchPercent = computed(() =>
@@ -163,9 +173,9 @@ async function loadIssues() {
   issuesLoading.value = true
   issuesError.value = ''
   try {
-    // 只取第一批 100 条 open issue，翻页交给列表页
+    // 只取第一批 100 条，翻页交给列表页
     const data = await githubApi.listIssues({
-      state: 'open',
+      state: issuesState.value,
       sort: 'created',
       direction: 'desc',
       page: 1,
@@ -182,6 +192,14 @@ async function loadIssues() {
   } finally {
     issuesLoading.value = false
   }
+}
+
+/** 切换列表状态：选中项作废（旧编号不在新列表里，留着会误操作） */
+function changeIssuesState(state) {
+  if (state === issuesState.value) return
+  issuesState.value = state
+  selectedNumbers.value = []
+  loadIssues()
 }
 
 function isSelected(number) {
@@ -365,13 +383,25 @@ onMounted(() => {
 
           <TabsContent value="issues" class="mt-2 min-h-0 flex-1 overflow-y-auto pr-1">
             <div class="flex flex-col gap-3">
+              <!-- 列表状态：批量重开只在已关闭的条目上有意义，所以必须能切到 closed -->
+              <Tabs
+                :model-value="issuesState"
+                @update:model-value="changeIssuesState"
+              >
+                <TabsList class="h-8">
+                  <TabsTrigger value="open" class="px-3 text-xs">未关闭</TabsTrigger>
+                  <TabsTrigger value="closed" class="px-3 text-xs">已关闭</TabsTrigger>
+                  <TabsTrigger value="all" class="px-3 text-xs">全部</TabsTrigger>
+                </TabsList>
+              </Tabs>
+
               <!-- 工具条 -->
               <div class="flex flex-wrap items-center justify-between gap-2">
                 <div class="flex items-center gap-2">
                   <div class="flex items-center gap-2">
                     <Checkbox :model-value="allSelected" @update:model-value="toggleAll" />
                     <span class="text-xs text-muted-foreground">
-                      已选 {{ selectedCount }} / 共 {{ issues.length }} 条（只列前 100 条未关闭 issue）
+                      已选 {{ selectedCount }} / 共 {{ issues.length }} 条（{{ issuesScopeHint }}）
                     </span>
                   </div>
                   <Button variant="ghost" size="sm" :disabled="issuesLoading" title="刷新" @click="loadIssues">
@@ -405,8 +435,6 @@ onMounted(() => {
                       加标签
                     </Button>
                   </div>
-
-                  <Separator orientation="vertical" class="h-5" />
 
                   <Button
                     variant="outline"
@@ -456,14 +484,14 @@ onMounted(() => {
                 class="flex items-center gap-2 rounded-xl border border-border bg-card px-4 py-6 text-sm text-muted-foreground"
               >
                 <IconLoader class="size-4 animate-spin" />
-                正在读取未关闭的 issue…
+                正在读取 issue…
               </div>
 
               <div
                 v-else-if="!issues.length"
                 class="rounded-xl border border-dashed border-border px-4 py-8 text-center text-sm text-muted-foreground"
               >
-                当前没有未关闭的 issue。
+                当前没有符合条件的 issue。
               </div>
 
               <!-- 列表 -->
@@ -471,16 +499,14 @@ onMounted(() => {
                 <li
                   v-for="issue in issues"
                   :key="issue.number"
-                  class="flex items-start gap-3 rounded-lg border border-border bg-card px-3 py-2.5"
+                  class="flex cursor-pointer items-start gap-3 rounded-lg border border-border bg-card px-3 py-2.5 transition-colors hover:bg-accent/50"
                   :class="isSelected(issue.number) ? 'ring-1 ring-ring/40' : ''"
+                  @click="toggleIssue(issue.number)"
                 >
-                  <div
-                    class="mt-0.5 flex cursor-pointer items-center"
-                    @click="toggleIssue(issue.number)"
-                  >
+                  <div class="mt-0.5 flex items-center">
                     <Checkbox :model-value="isSelected(issue.number)" />
                   </div>
-                  <div class="min-w-0 flex-1" @click="toggleIssue(issue.number)">
+                  <div class="min-w-0 flex-1">
                     <div class="flex items-baseline gap-2">
                       <span class="shrink-0 font-mono text-[11px] text-muted-foreground">#{{ issue.number }}</span>
                       <span class="truncate text-sm">{{ issue.title }}</span>

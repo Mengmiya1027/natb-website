@@ -57,6 +57,15 @@ const bindMode = ref('bind-github')
 const unbinding = ref(false)
 
 const isGh = computed(() => store.isLoggedIn)
+/**
+ * GitHub 侧要区分凭据来源：OAuth 授权与 Token 在「能否切直连」上行为不同。
+ * 老会话没记过来源时留空，不硬猜一个写上去。
+ */
+const ghMethodLabel = computed(() => {
+  if (store.authMethod === 'oauth') return 'GitHub OAuth 授权'
+  if (store.authMethod === 'pat') return 'GitHub Personal Access Token'
+  return 'GitHub 账号'
+})
 
 watch(
   () => props.open,
@@ -261,7 +270,7 @@ function logout() {
           <dl class="border-border flex flex-col gap-1.5 border-t pt-3 text-xs">
             <div class="flex items-center justify-between gap-3">
               <dt class="text-muted-foreground">登录方式</dt>
-              <dd class="font-medium">{{ isGh ? 'GitHub 账号' : 'QQ 邮箱' }}</dd>
+              <dd class="font-medium">{{ isGh ? ghMethodLabel : 'QQ 邮箱' }}</dd>
             </div>
             <div class="flex items-center justify-between gap-3">
               <dt class="text-muted-foreground">角色</dt>

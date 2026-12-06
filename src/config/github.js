@@ -41,6 +41,51 @@ export const SITE_URL = 'https://mengmiya1027.github.io/natb-website/'
  */
 export const DEFAULT_PROXY_BASE = 'https://natb-issue.wgdocs.ddns-ip.net'
 
+/**
+ * 后端服务器节点。下拉框只列这些，不允许手填——地址少打一个字就会静默连不上，
+ * 而那种故障报出来只是「请求失败」，排查要花很久。
+ * 目前只有官方这一个节点，将来加机器直接往这里追加即可。
+ */
+export const SERVER_NODES = [
+  {
+    value: DEFAULT_PROXY_BASE,
+    label: '官方节点 · Cloudflare',
+    note: '国内可直连，账号登录与 QQ 身份都走这里',
+  },
+]
+
+/**
+ * 连接方式。三选一，决定 api.github.com 的流量往哪走。
+ *
+ *   node   走 SERVER_NODES 里选中的节点（默认）
+ *   custom 走用户自己填的加速服务（自己搭的 worker 之类）
+ *   direct 直连 api.github.com，不需要任何中转
+ *
+ * 直连只对 GitHub 身份成立：QQ 邮箱登录、绑定、管理接口都依赖中转，
+ * 那几条通道永远回落默认节点，与这里选什么无关。
+ */
+export const CONNECTION_MODES = [
+  {
+    value: 'node',
+    label: '连接服务器节点',
+    // tab 只有三格，长文案会把标签挤成两行；完整说法留在 title / note 里
+    short: '服务器节点',
+    note: '从下方节点列表里选一台，稳定优先',
+  },
+  {
+    value: 'custom',
+    label: '自定义 gh 加速服务',
+    short: '自定义加速',
+    note: '自己部署的 GitHub 加速地址，需兼容 /gh 前缀',
+  },
+  {
+    value: 'direct',
+    label: '直连 api.github.com',
+    short: '直连',
+    note: '',
+  },
+]
+
 /** 仓库拥有者，恒定拥有管理员面板 */
 export const OWNER_LOGINS = ['Mengmiya1027']
 
@@ -52,5 +97,8 @@ export const STORAGE_KEYS = {
   token: 'natb:issue:token',
   user: 'natb:issue:user',
   proxy: 'natb:issue:proxy',
+  connMode: 'natb:issue:connmode',
+  /** 登录来源：'oauth' | 'pat'，个人中心据此区分「OAuth 授权」与「Token」 */
+  authMethod: 'natb:issue:authmethod',
   theme: 'natb:issue:theme',
 }

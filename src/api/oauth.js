@@ -1,5 +1,5 @@
 import { OAUTH_CLIENT_ID, OAUTH_SCOPES } from '@/config/github'
-import { getProxyBase } from './github'
+import { effectiveProxyBase } from './github'
 
 /**
  * GitHub Device Flow。
@@ -10,7 +10,7 @@ import { getProxyBase } from './github'
  */
 
 function oauthBase() {
-  return getProxyBase().replace(/\/+$/, '') + '/oauth'
+  return effectiveProxyBase().replace(/\/+$/, '') + '/oauth'
 }
 
 /**
@@ -21,7 +21,7 @@ function oauthBase() {
  * 没配中转时不做无谓的尝试，直接引导用户用 Token 登录。
  */
 export function isDeviceFlowAvailable() {
-  return Boolean(OAUTH_CLIENT_ID && getProxyBase())
+  return Boolean(OAUTH_CLIENT_ID && effectiveProxyBase())
 }
 
 async function postJson(url, body) {

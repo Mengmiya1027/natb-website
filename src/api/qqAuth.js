@@ -9,7 +9,7 @@
  */
 import { DEFAULT_PROXY_BASE, STORAGE_KEYS } from '@/config/github'
 import { errorText } from '@/api/github'
-import { getProxyBase } from '@/api/github'
+import { effectiveProxyBase } from '@/api/github'
 
 const QQ_TOKEN_KEY = 'natb:qq:token'
 const QQ_USER_KEY = 'natb:qq:user'
@@ -84,7 +84,9 @@ export function clearQqSession() {
 }
 
 function base() {
-  const configured = getProxyBase()
+  // QQ 邮箱登录只有中转提供；即便用户选了直连，这里也回落到默认节点，
+  // 否则 QQ 身份会直接失效——那是另一套凭据，不该被 GitHub 的连接方式带走。
+  const configured = effectiveProxyBase()
   return (configured || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
 }
 

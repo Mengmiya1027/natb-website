@@ -32,6 +32,125 @@ function writeStore(key, value) {
   }
 }
 
+/* ---------------- 凭据加密存储 ----------------
+ *
+ * GitHub 的 token 原来明文躺在 localStorage 里：打开开发者工具 → Application →
+ * Local Storage 就能直接看到 ghp_xxx，截屏、录屏、共用机器都会漏。
+ *
+ * 这里用 Web Crypto 的 AES-GCM 加密后再落盘，密钥是一枚 non-extractable 的 CryptoKey，
+ * 存在 IndexedDB 里。non-extractable 意味着连脚本本身都导不出原始密钥字节。
+ *
+ * 说清楚它的边界：这挡的是「随手一看就被抄走」，挡不住已经能在你页面上执行脚本的攻击者
+ * ——那种情况下他直接读内存里的明文即可，任何前端方案都拦不住。
+ */
+
+const CRYPTO_DB = 'natb-issue'
+const CRYPTO_STORE = 'crypto'
+const CRYPTO_KEY_ID = 'token-key'
+const TOKEN_PREFIX = 'v1:'
+
+/** 内存里的明文副本：所有同步读取都从这里拿，加密只在落盘那一刻发生 */
+let tokenCache = ''
+/** 首次初始化只做一次，多个调用方共用同一个 Promise */
+let tokenReady = null
+
+function idbOpen() {
+  return new Promise((resolve, reject) => {
+    const req = indexedDB.open(CRYPTO_DB, 1)
+    req.onupgradeneeded = () => {
+      if (!req.result.objectStoreNames.contains(CRYPTO_STORE)) {
+        req.result.createObjectStore(CRYPTO_STORE)
+      }
+    }
+    req.onsuccess = () => resolve(req.result)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+function idbGet(db, key) {
+  return new Promise((resolve, reject) => {
+    const req = db.transaction(CRYPTO_STORE, 'readonly').objectStore(CRYPTO_STORE).get(key)
+    req.onsuccess = () => resolve(req.result ?? null)
+    req.onerror = () => reject(req.error)
+  })
+}
+
+function idbPut(db, key, value) {
+  return new Promise((resolve, reject) => {
+    const tx = db.transaction(CRYPTO_STORE, 'readwrite')
+    tx.objectStore(CRYPTO_STORE).put(value, key)
+    tx.oncomplete = () => resolve()
+    tx.onerror = () => reject(tx.error)
+  })
+}
+
+let cryptoKey = null
+
+async function ensureKey() {
+  if (cryptoKey) return cryptoKey
+  if (!globalThis.crypto?.subtle || !globalThis.indexedDB) return null
+  const db = await idbOpen()
+  const existing = await idbGet(db, CRYPTO_KEY_ID)
+  if (existing) {
+    cryptoKey = existing
+    return cryptoKey
+  }
+  // extractable = false：密钥字节无法被导出，只能用来加解密
+  const key = await crypto.subtle.generateKey({ name: 'AES-GCM', length: 256 }, false, [
+    'encrypt',
+    'decrypt',
+  ])
+  await idbPut(db, CRYPTO_KEY_ID, key)
+  cryptoKey = key
+  return cryptoKey
+}
+
+function toB64(bytes) {
+  let s = ''
+  for (const b of new Uint8Array(bytes)) s += String.fromCharCode(b)
+  return btoa(s)
+}
+
+function fromB64(text) {
+  const bin = atob(text)
+  const out = new Uint8Array(bin.length)
+  for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i)
+  return out
+}
+
+async function encryptToken(plain) {
+  const key = await ensureKey()
+  if (!key) return ''
+  const iv = crypto.getRandomValues(new Uint8Array(12))
+  const data = new TextEncoder().encode(plain)
+  const buf = await crypto.subtle.encrypt({ name: 'AES-GCM', iv }, key, data)
+  return TOKEN_PREFIX + toB64(iv) + ':' + toB64(buf)
+}
+
+async function decryptToken(blob) {
+  const key = await ensureKey()
+  if (!key) return ''
+  const [, ivB64, dataB64] = blob.split(':')
+  if (!ivB64 || !dataB64) return ''
+  const plain = await crypto.subtle.decrypt(
+    { name: 'AES-GCM', iv: fromB64(ivB64) },
+    key,
+    fromB64(dataB64),
+  )
+  return new TextDecoder().decode(plain)
+}
+
+/** 写加密串；失败时退回明文，宁可降级也不要让人因为写不进存储而登不上 */
+async function persistToken(plain) {
+  try {
+    const blob = await encryptToken(plain)
+    if (blob) writeStore(STORAGE_KEYS.token, blob)
+    else writeStore(STORAGE_KEYS.token, plain)
+  } catch {
+    writeStore(STORAGE_KEYS.token, plain)
+  }
+}
+
 /**
  * 开发环境下可选的只读兜底 token。
  * 匿名访问每小时只有 60 次配额，一次页面加载就要用掉 5 次；
@@ -43,8 +162,75 @@ const DEV_READ_TOKEN =
     ? String(import.meta.env.VITE_GITHUB_READ_TOKEN)
     : ''
 
+/**
+ * 同步拿明文 token。
+ *
+ * 所有请求路径都靠它取值，所以必须同步。加密串的解密在 initToken() 里做一次，
+ * 结果进 tokenCache；未初始化时先读原始值——老版本存的是明文，直接认。
+ */
 export function getToken() {
-  return readStore(STORAGE_KEYS.token) || ''
+  if (tokenCache) return tokenCache
+  const raw = readStore(STORAGE_KEYS.token) || ''
+  return raw.startsWith(TOKEN_PREFIX) ? '' : raw
+}
+
+/**
+ * 启动时调一次：把磁盘上的加密凭据解出来放进内存。
+ * 解密失败（换过设备、清了 IndexedDB、密钥丢了）就当没登录，清掉坏数据。
+ */
+export function initToken() {
+  if (tokenReady) return tokenReady
+  tokenReady = (async () => {
+    const raw = readStore(STORAGE_KEYS.token) || ''
+    if (!raw.startsWith(TOKEN_PREFIX)) {
+      // 老版本明文，顺手升级成加密存储
+      if (raw) {
+        tokenCache = raw
+        persistToken(raw)
+      }
+      return tokenCache
+    }
+    try {
+      tokenCache = await decryptToken(raw)
+      if (!tokenCache) throw new Error('empty')
+    } catch {
+      // 解不开就清掉：留着一个永远解不开的密文只会让每次启动都白试一遍
+      tokenCache = ''
+      writeStore(STORAGE_KEYS.token, null)
+      writeStore(STORAGE_KEYS.authMethod, null)
+    }
+    return tokenCache
+  })()
+  return tokenReady
+}
+
+/** 登录来源：'oauth'（Device Flow 换来的）或 'pat'（用户自己粘贴的 Token） */
+export function getAuthMethod() {
+  const saved = readStore(STORAGE_KEYS.authMethod)
+  return saved === 'oauth' || saved === 'pat' ? saved : ''
+}
+
+/**
+ * 按前缀推断这枚凭据的来历，给没有记录来源的老会话用。
+ *
+ * GitHub 给每类凭据都带了固定前缀：
+ *   gho_        OAuth app 的用户令牌 —— Device Flow 换出来的就是它
+ *   ghp_        经典 PAT
+ *   github_pat_ 细粒度 PAT
+ *   ghu_ / ghs_ GitHub App 的用户/安装令牌，本站不用
+ *
+ * 认不出的前缀一律返回空串，不硬猜：猜错会让用户在「能不能切直连」上得到错误结论。
+ */
+export function inferAuthMethod(token) {
+  const value = String(token || '')
+  if (!value) return ''
+  if (value.startsWith('gho_')) return 'oauth'
+  if (value.startsWith('ghp_') || value.startsWith('github_pat_')) return 'pat'
+  return ''
+}
+
+export function setAuthMethod(method) {
+  writeStore(STORAGE_KEYS.authMethod, method === 'oauth' || method === 'pat' ? method : null)
 }
 
 /** 实际发请求时用的凭据：登录用户优先，其次开发环境的只读兜底 */
@@ -53,7 +239,14 @@ export function getEffectiveToken() {
 }
 
 export function setToken(token) {
-  writeStore(STORAGE_KEYS.token, token || null)
+  const plain = token ? String(token) : ''
+  tokenCache = plain
+  if (!plain) {
+    writeStore(STORAGE_KEYS.token, null)
+    return
+  }
+  // 落盘异步进行：内存里已经生效，加密只是写盘那一层的事
+  persistToken(plain)
 }
 
 /* clearToken 可能由任意一次 401 触发，而 store 里的登录态是另一份内存副本。
@@ -116,7 +309,9 @@ export function isCredentialInvalid(status, payload) {
 }
 
 export function clearToken() {
+  tokenCache = ''
   writeStore(STORAGE_KEYS.token, null)
+  writeStore(STORAGE_KEYS.authMethod, null)
   writeStore(STORAGE_KEYS.user, null)
   for (const fn of tokenClearedListeners) {
     try {
@@ -157,6 +352,25 @@ export function setProxyBase(base) {
   writeStore(STORAGE_KEYS.proxy, base ? String(base).trim() : '')
 }
 
+/**
+ * 连接方式：'node' | 'custom' | 'direct'。
+ *
+ * 与 setProxyBase 并存而不是取代它：proxy 存的是「地址」，这里存的是「怎么用这个地址」。
+ * 直连时地址照旧留着，切回来不用重新填。
+ *
+ * 老用户没有这个键，按当前是否有地址推导：有地址就是节点模式，没地址就是直连。
+ */
+export function getConnectionMode() {
+  const saved = readStore(STORAGE_KEYS.connMode)
+  if (saved === 'node' || saved === 'custom' || saved === 'direct') return saved
+  return getProxyBase() ? 'node' : 'direct'
+}
+
+export function setConnectionMode(mode) {
+  const next = ['node', 'custom', 'direct'].includes(mode) ? mode : 'node'
+  writeStore(STORAGE_KEYS.connMode, next)
+}
+
 export function getCachedUser() {
   const raw = readStore(STORAGE_KEYS.user)
   if (!raw) return null
@@ -171,14 +385,22 @@ export function setCachedUser(user) {
   writeStore(STORAGE_KEYS.user, user ? JSON.stringify(user) : null)
 }
 
+/**
+ * 中转地址：直连模式下返回空串，调用方据此走 api.github.com。
+ * 节点与自定义两种模式都返回地址，差别只在地址从哪来。
+ */
+export function effectiveProxyBase() {
+  return getConnectionMode() === 'direct' ? '' : getProxyBase()
+}
+
 /** 当前是否走中转。页面用它提示网络状态 */
 export function isProxyEnabled() {
-  return Boolean(getProxyBase())
+  return Boolean(effectiveProxyBase())
 }
 
 /** 中转模式下 API 走 <proxy>/gh，直连时就是 api.github.com */
 export function apiBase() {
-  const base = getProxyBase()
+  const base = effectiveProxyBase()
   return base ? base.replace(/\/+$/, '') + '/gh' : DIRECT_ORIGIN
 }
 

@@ -11,7 +11,13 @@ import { toast } from 'vue-sonner'
 
 import { useIssueStore } from '@/stores/issue'
 import QqProfileSetupDialog from '@/components/issue/QqProfileSetupDialog.vue'
-import { ISSUE_REPO_URL, PAT_CREATE_URL, DEFAULT_PROXY_BASE } from '@/config/github'
+import {
+  ISSUE_REPO_URL,
+  PAT_CREATE_URL,
+  DEFAULT_PROXY_BASE,
+  SERVER_NODES,
+  CONNECTION_MODES,
+} from '@/config/github'
 import { probeConnection } from '@/api/github'
 import { isDeviceFlowAvailable } from '@/api/oauth'
 import { sendCode as sendQqCodeMail, verifyCode as verifyQqCodeMail } from '@/api/qqAuth'
@@ -23,7 +29,6 @@ import {
   Dialog,
   DialogContent,
   DialogDescription,
-  DialogFooter,
   DialogHeader,
   DialogTitle,
 } from '@/components/ui/dialog'
@@ -54,6 +59,13 @@ import {
 } from '@/components/ui/input-otp'
 import { Label } from '@/components/ui/label'
 import { Separator } from '@/components/ui/separator'
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
 import AccountCenterDialog from './AccountCenterDialog.vue'
 import QqBanDialog from './QqBanDialog.vue'
@@ -74,6 +86,8 @@ import IconUserRound from '~icons/lucide/user-round'
 import IconCircleHelp from '~icons/lucide/circle-help'
 import IconBookMarked from '~icons/lucide/book-marked'
 import IconLogIn from '~icons/lucide/log-in'
+import IconActivity from '~icons/lucide/activity'
+import IconSave from '~icons/lucide/save'
 
 const props = defineProps({
   authOpen: { type: Boolean, default: false },
@@ -318,47 +332,242 @@ async function submitPat() {
 
 /* ---------------- 连接设置 ---------------- */
 
-const proxyInput = ref(store.proxyBase)
+/** 连接方式：node（选节点）/ custom（自定义加速服务）/ direct（直连） */
+const connMode = ref(store.connectionMode)
+/**
+ * 切直连时的补登窗格。
+ * 直连下 OAuth 重新授权这条路断了（端点不返回 CORS 头），但已到手的凭据照样能用。
+ * 所以这不是登出确认，而是：先把连接方式落盘，再引导换一枚 PAT 让直连自洽。
+ */
+const directPatOpen = ref(false)
+const directPatLoading = ref(false)
+
+/** 节点模式下选中的地址；也是自定义模式那台地址的来源 */
+const nodeValue = ref(store.proxyBase || DEFAULT_PROXY_BASE)
+/** 自定义模式独立存一份，和节点选择互不覆盖 */
+const customInput = ref('')
 const proxyTesting = ref(false)
+/** 保存过程中：保存按钮同样要转圈，避免连点写两次 */
+const proxySaving = ref(false)
 const proxyResult = ref(null)
 
 watch(
   () => props.settingsOpen,
   (open) => {
-    if (open) {
-      proxyInput.value = store.proxyBase
-      proxyResult.value = null
-    }
+    if (!open) return
+    connMode.value = store.connectionMode
+    nodeValue.value = SERVER_NODES.some((n) => n.value === store.proxyBase)
+      ? store.proxyBase
+      : DEFAULT_PROXY_BASE
+    // 存量地址不在节点列表里，说明它本来就是自定义的
+    customInput.value = SERVER_NODES.some((n) => n.value === store.proxyBase)
+      ? ''
+      : store.proxyBase || ''
+    proxyResult.value = null
+    // 匿名不允许偏离节点：打开面板时直接把存量状态纠正回来
+    if (!store.isLoggedIn) resetToNode(true)
   },
 )
 
-const proxyOn = computed(() => Boolean(store.proxyBase))
+/**
+ * 「当前」这一行说的是已经生效的连接，与 tab 上还没保存的选择无关。
+ * 之前这里混用了 store 和 connMode 两个来源：proxyOn 读 store、文案读 tab，
+ * 于是保存成节点后切到直连 tab，"当前" 会显示成节点、再切自定义又变成自定义——
+ * 一个没保存的选择把生效状态改写了一遍。
+ */
+/** Tab 下方那行说明；为空的模式（比如直连）整行不渲染 */
+const modeNote = computed(() =>
+  canChooseMode.value
+    ? CONNECTION_MODES.find((m) => m.value === connMode.value)?.note || ''
+    : 'QQ 邮箱身份依赖中转，连接方式固定为服务器节点',
+)
+
+const savedModeLabel = computed(() => {
+  if (store.connectionMode === 'direct') return '直连'
+  if (store.connectionMode === 'custom') return '自定义加速'
+  return '服务器节点'
+})
+const proxyOn = computed(() => store.connectionMode !== 'direct')
+
+/** 这次要测/要存的地址：直连为空串，其余取 tab 下当前输入的值 */
+const activeBase = computed(() => {
+  if (connMode.value === 'direct') return ''
+  if (connMode.value === 'custom') return customInput.value.trim()
+  return nodeValue.value
+})
+const activeBaseValid = computed(() => /^https?:\/\/[^\s]+$/i.test(activeBase.value))
+
+/**
+ * 测试按钮能用与否。直连永远可以测（测的就是 api.github.com），
+ * 自定义地址没填时不能测——过去空串会被当成"没配中转"而静默去测直连，
+ * 测出一个漂亮的延迟，实际测的根本不是用户想验的那台。
+ */
+const canTest = computed(() => connMode.value === 'direct' || activeBaseValid.value)
+/**
+ * 只有 GitHub 身份能用这三档：QQ 邮箱登录、绑定、管理接口都依赖中转，
+ * 选直连等于把自己的登录凭据通道掐断，所以那几种情况一律锁用节点。
+ */
+/** 未登录没有选择权：中转是匿名请求唯一能借到凭据的通道 */
+const canChooseMode = computed(() => Boolean(store.isLoggedIn))
+
+/** 把连接方式强制拉回官方节点。quiet 用于「本来就不该偏离」的静默纠正 */
+function resetToNode(quiet) {
+  if (store.connectionMode === 'node' && store.proxyBase === DEFAULT_PROXY_BASE) return false
+  connMode.value = 'node'
+  nodeValue.value = DEFAULT_PROXY_BASE
+  store.updateConnectionMode('node')
+  store.updateProxyBase(DEFAULT_PROXY_BASE)
+  proxyResult.value = null
+  if (!quiet) toast.info('已退出 GitHub 登录，连接方式改回服务器节点')
+  return true
+}
+
+/**
+ * 方案二：连接方式只管流量走哪，不再拿登录态当开关。
+ * 唯一的硬约束是「匿名必须走节点」——中转是匿名请求唯一能借到凭据的通道，
+ * 而 QQ 身份、绑定、管理接口也只有中转提供。
+ * 已登录（含 PAT）时三种方式都允许，切直连不再强制退出登录。
+ */
+watch(canChooseMode, (canChoose) => {
+  if (canChoose) return
+  /* 掉到匿名：强制回节点，此时 direct/custom 都已失去意义。
+   * 这里必须安静——退出登录本身已经弹了「已退出登录」，
+   * 再补一条「连接方式改回服务器节点」就是同一件事说两遍。 */
+  if (connMode.value !== 'node') resetToNode(true)
+})
 const rate = computed(() => store.rate)
 const ratePercent = computed(() =>
   rate.value?.limit ? Math.round((rate.value.remaining / rate.value.limit) * 100) : 0,
 )
+/* 这行数字是谁的额度，取决于请求带没带自己的凭据：
+ * 登录后 Authorization 是你的 token，中转原样透传，扣的是你账号的 5000；
+ * 未登录时前端不发凭据，由中转代签一枚共用 token，扣的是全站匿名访客共享的那一份。 */
+const rateScope = computed(() => (store.isLoggedIn ? '你的账号额度' : '中转公共额度'))
 
+/**
+ * 测的是「当前 tab 下填的东西」，不是已经保存的那个地址。
+ * 用户切到自定义、填了地址但还没保存就点测试，要验的是这台新服务器能不能通，
+ * 否则这个按钮就只是把上一次的结果又念了一遍。
+ */
 async function testProxy(base) {
+  // 自定义地址没填时不要回退去测直连：那会给出一个与本意无关的"连接正常"
+  if (connMode.value !== 'direct' && !/^https?:\/\/[^\s]+$/i.test(String(base || '').trim())) {
+    toast.error('请先填写地址，再测试连接')
+    return null
+  }
   proxyTesting.value = true
   try {
     const r = await probeConnection(base)
     proxyResult.value = r
-    if (r.ok) toast.success(`连接正常，延迟 ${r.ms} ms`)
-    else toast.error(r.status ? `连接失败（HTTP ${r.status}）` : '无法连接，请检查地址或网络')
+    // 结果记在它自己的来源上，避免「测的是预览值、显示在已生效那一行」
+    resultFor.value = probeLabel.value
+    if (r.ok) toast.success(`${probeLabel.value} 连接正常，延迟 ${r.ms} ms`)
+    else toast.error(r.status ? `${probeLabel.value} 连接失败（HTTP ${r.status}）` : `${probeLabel.value} 无法连接`)
     return r
   } finally {
     proxyTesting.value = false
   }
 }
 
+/** 这次测试指向哪条通道，写进 toast 与结果行，用户才知道验的是谁 */
+const probeLabel = computed(() => {
+  if (connMode.value === 'direct') return '直连'
+  if (connMode.value === 'custom') return '自定义加速'
+  return '服务器节点'
+})
+/** 最近一次测试结果属于哪条通道 */
+const resultFor = ref('')
+
+/** 保存并应用：先写连接方式，再写地址，最后实测一次 */
 async function saveProxy() {
-  store.updateProxyBase(proxyInput.value)
-  toast.success(proxyInput.value ? '已切换到加速中转' : '已切回直连')
-  await testProxy(proxyInput.value)
+  if (proxySaving.value) return
+  if (connMode.value !== 'direct' && !activeBaseValid.value) {
+    toast.error('请填写以 http:// 或 https:// 开头的有效地址')
+    return
+  }
+  /* 已登录、这次要切直连、且手头这枚凭据是 OAuth 换来的：先开补登窗格。
+   * 未登录不可能走到这里——Tab 在未登录时整体禁用，store 启动时也已锁成节点。
+   * 已是 PAT 登录的不用补登：直连下 PAT 照常可用，再让用户粘一遍等于白要一次。
+   * authMethod 为空（老会话认不出前缀）也不补登，宁可放行——补登是可选动作，
+   * 卡在一个猜不出来的来源上拦截保存，比放过更糟。 */
+  if (
+    connMode.value === 'direct' &&
+    store.isLoggedIn &&
+    store.authMethod === 'oauth' &&
+    store.connectionMode !== 'direct'
+  ) {
+    patValue.value = ''
+    directPatOpen.value = true
+    return
+  }
+  await applyProxy()
 }
+
+/**
+ * 补登窗格里点「切换并登录」。
+ *
+ * 顺序不能反：loginWithToken 会立刻打 api.github.com 验身份，
+ * 若此时仍是中转地址，这枚 PAT 会被送到错误的地方等着超时。
+ */
+async function submitDirectPat() {
+  const value = patValue.value.trim()
+  if (!value) return
+  directPatLoading.value = true
+  try {
+    store.updateConnectionMode('direct')
+    if (store.proxyBase) store.updateProxyBase(activeBase.value || store.proxyBase)
+    await store.loginWithToken(value)
+    toast.success(`已切换为直连，并以 ${store.user?.login || 'GitHub 账号'} 登录`)
+    patValue.value = ''
+    directPatOpen.value = false
+  } catch (err) {
+    toast.error(err?.message || 'Token 校验失败')
+  } finally {
+    directPatLoading.value = false
+  }
+}
+
+
+
+/**
+ * 真正写连接方式并实测。补登窗格里选「暂不登录」也走这里。
+ *
+ * 不退登录：连接方式只管流量走哪，token 本身在直连下照样能用
+ * （api.github.com 的预检放行 Authorization，Access-Control-Allow-Origin: *）。
+ * 直连下唯一失效的是「用 OAuth 重新授权」这条路。
+ */
+async function applyProxy() {
+  if (proxySaving.value) return
+  proxySaving.value = true
+  try {
+    store.updateConnectionMode(connMode.value)
+    // 直连时不覆盖已保存的地址：切回来还要用
+    if (connMode.value !== 'direct') store.updateProxyBase(activeBase.value)
+    toast.success(
+      connMode.value === 'direct'
+        ? '已切换为直连'
+        : connMode.value === 'custom'
+          ? '已应用自定义加速服务'
+          : '已应用服务器节点',
+    )
+    // 存完顺手实测一次：切过去的通道到底通不通，用户不用再点一下
+    await testProxy(activeBase.value)
+  } catch (err) {
+    toast.error(err?.message || '应用连接设置失败')
+  } finally {
+    proxySaving.value = false
+  }
+}
+
+/** 切到直连时不该再显示上一次的延迟，那是别的通道的数字 */
+watch(connMode, () => {
+  proxyResult.value = null
+})
 
 /** 退出登录的二次确认开关：下拉菜单和设置面板都走它 */
 const logoutConfirmOpen = ref(false)
+
+
 
 /** 首次登录的引导弹窗：只在没走过引导、且未绑定 GitHub 时弹一次 */
 const qqSetupOpen = ref(false)
@@ -376,10 +585,18 @@ function requestLogout() {
 }
 
 function logout() {
-  if (isQqOnly.value) store.logoutQq()
+  const qq = isQqOnly.value
+  if (qq) store.logoutQq()
   else store.logout()
-  toast.success('已退出登录')
   settingsOpenModel.value = false
+  if (qq) {
+    toast.success('已退出登录')
+    return
+  }
+  /* GitHub 身份：登出后连接方式必须回落节点。
+   * 若确实需要回落，resetToNode 那条提示已经把「登出 + 连接方式变了」讲全了，
+   * 再补一句「已退出登录」就是同一件事说两遍；只有不需要回落时才用它兜底。 */
+  if (!resetToNode(false)) toast.success('已退出登录')
 }
 
 const displayName = computed(() => {
@@ -807,40 +1024,113 @@ onBeforeUnmount(resetFlow)
         </div>
 
         <div class="flex flex-col gap-4 px-5 py-4">
+          <!-- 连接方式：三项互斥，用 tab 比下拉少一次点击，也一眼看得到全部选项 -->
           <div class="grid gap-1.5">
-            <Label for="proxy">加速中转地址</Label>
-            <Input id="proxy" v-model="proxyInput" placeholder="https://your-worker.workers.dev（留空即直连）" />
+            <span class="text-sm font-medium">连接方式</span>
+            <Tabs v-model="connMode">
+              <TabsList class="grid w-full grid-cols-3">
+                <TabsTrigger
+                  v-for="m in CONNECTION_MODES"
+                  :key="m.value"
+                  :value="m.value"
+                  :disabled="!canChooseMode"
+                  :title="m.label"
+                >
+                  {{ m.short }}
+                </TabsTrigger>
+              </TabsList>
+            </Tabs>
+            <p v-if="modeNote" class="text-muted-foreground text-xs">{{ modeNote }}</p>
+          </div>
+
+          <!-- 节点：只允许从列表里选，手填地址打错一个字就会静默连不上 -->
+          <div v-if="connMode === 'node'" class="grid gap-1.5">
+            <Label for="node">后端服务器节点</Label>
+            <Select v-model="nodeValue">
+              <SelectTrigger id="node" class="w-full">
+                <SelectValue placeholder="选择节点" />
+              </SelectTrigger>
+              <SelectContent>
+                <SelectItem v-for="n in SERVER_NODES" :key="n.value" :value="n.value">
+                  {{ n.label }}
+                </SelectItem>
+              </SelectContent>
+            </Select>
             <p class="text-muted-foreground text-xs">
-              默认地址：<code class="bg-muted rounded px-1 py-0.5 font-mono">{{ DEFAULT_PROXY_BASE }}</code>
+              {{ SERVER_NODES.find((n) => n.value === nodeValue)?.note }}
             </p>
             <p class="text-muted-foreground text-xs">
-              留空即直连 api.github.com（账号登录会因此不可用）；填写后所有请求走 &lt;地址&gt;/gh。
+              所有请求走 <code class="bg-muted rounded px-1 py-0.5 font-mono">&lt;节点&gt;/gh</code>，账号登录与 QQ 身份都可用。
             </p>
           </div>
 
-          <div class="flex items-center justify-between text-sm">
-            <span class="flex items-center gap-1.5">
-              <component :is="proxyOn ? IconWifi : IconWifiOff" class="size-4" />
-              {{ proxyOn ? '当前：加速中转' : '当前：直连' }}
-            </span>
-            <span v-if="proxyResult" class="text-muted-foreground text-xs tabular-nums">
-              {{ proxyResult.ok ? `${proxyResult.ms} ms` : proxyResult.status ? `HTTP ${proxyResult.status}` : '不可达' }}
-            </span>
+          <!-- 自定义：自己部署的加速服务 -->
+          <div v-else-if="connMode === 'custom'" class="grid gap-1.5">
+            <Label for="proxy">自定义 gh 加速服务地址</Label>
+            <Input
+              id="proxy"
+              v-model="customInput"
+              placeholder="https://your-worker.workers.dev"
+            />
+            <p class="text-muted-foreground text-xs">
+              需兼容 <code class="bg-muted rounded px-1 py-0.5 font-mono">/gh</code> 前缀转发，否则请求会失败。
+            </p>
           </div>
 
-          <div class="flex flex-wrap gap-2">
-            <Button variant="outline" :disabled="proxyTesting" @click="testProxy(proxyInput)">
-              {{ proxyTesting ? '测试中…' : '测试连接' }}
-            </Button>
-            <Button @click="saveProxy">保存并应用</Button>
-            <Button variant="ghost" @click="proxyInput = DEFAULT_PROXY_BASE">恢复默认</Button>
+          <!-- 直连 -->
+          <p v-else class="text-muted-foreground text-xs leading-relaxed">
+            直接请求 api.github.com，不经过任何中转。GitHub 的 OAuth 端点不返回 CORS 头，
+            因此 GitHub OAuth 登录不可用，只能用 Personal Access Token。
+          </p>
+
+          <!-- 状态与动作同排，整行锁定在内容区宽度内（w-full max-w-full）。
+               结果行完整显示、不截断：太长就靠 break-all 折行，把整组按钮换到下一行，
+               用换行换取内容区总宽度不变。 -->
+          <div class="flex w-full max-w-full flex-wrap items-center justify-between gap-y-2">
+            <div class="flex min-w-0 items-center gap-2 text-sm">
+              <component :is="proxyOn ? IconWifi : IconWifiOff" class="size-4 shrink-0" />
+              <span class="whitespace-nowrap">当前：{{ savedModeLabel }}</span>
+              <span
+                v-if="proxyResult"
+                class="text-muted-foreground text-xs break-all tabular-nums"
+              >
+                {{ resultFor }} · {{ proxyResult.ok ? `${proxyResult.ms} ms` : proxyResult.status ? `HTTP ${proxyResult.status}` : '无效' }}
+              </span>
+            </div>
+
+            <div class="flex shrink-0 items-center gap-2">
+              <Button
+                size="sm"
+                variant="outline"
+                class="gap-1.5"
+                :disabled="proxyTesting || !canTest"
+                @click="testProxy(activeBase)"
+              >
+                <IconLoader v-if="proxyTesting" class="size-3.5 animate-spin" />
+                <IconActivity v-else class="size-3.5 text-muted-foreground" />
+                {{ proxyTesting ? '测试中…' : '测试连接' }}
+              </Button>
+              <Button
+                size="sm"
+                class="gap-1.5"
+                :disabled="proxySaving || proxyTesting || (connMode !== 'direct' && !activeBaseValid)"
+                @click="saveProxy"
+              >
+                <IconLoader v-if="proxySaving" class="size-3.5 animate-spin" />
+                <IconSave v-else class="size-3.5" />
+                保存并应用
+              </Button>
+            </div>
           </div>
 
           <Separator />
 
           <div class="grid gap-1.5">
             <div class="flex items-center justify-between text-sm">
-              <span>接口限流</span>
+              <span>
+                接口限流
+                <span class="text-muted-foreground text-xs font-normal">（{{ rateScope }}）</span>
+              </span>
               <span class="text-muted-foreground text-xs tabular-nums">
                 {{ rate.limit ? `剩余 ${rate.remaining} / ${rate.limit}` : '尚未获取' }}
               </span>
@@ -851,17 +1141,82 @@ onBeforeUnmount(resetFlow)
           </div>
         </div>
 
-        <DialogFooter v-if="store.isLoggedIn" class="sm:justify-between">
-          <span class="text-muted-foreground text-xs">已登录：{{ store.user?.login }}</span>
-          <Button variant="destructive" size="sm" class="gap-2 font-semibold text-white" @click="requestLogout">
-            <IconLogOut class="size-4" />
-            退出登录
-          </Button>
-        </DialogFooter>
       </DialogContent>
     </Dialog>
 
     <QqProfileSetupDialog v-model:open="qqSetupOpen" :profile="qqSetupProfile" />
+
+    <!-- 切直连的补登窗格：左侧说清后果，右侧填 PAT（与登录面板一致：说明在左、表单在右） -->
+    <AlertDialog v-model:open="directPatOpen">
+      <AlertDialogContent class="w-[min(560px,94vw)] gap-0 overflow-hidden p-0 sm:max-w-none sm:rounded-xl">
+        <div class="border-border flex items-center gap-4 border-b px-5 pt-4 pb-3">
+          <div class="bg-muted grid size-9 shrink-0 place-items-center rounded-[10px]">
+            <IconWifiOff class="size-4" />
+          </div>
+          <div class="min-w-0">
+            <DialogTitle class="text-base leading-none">切换到直连</DialogTitle>
+            <DialogDescription class="mt-0.5 text-xs">
+              直连下 OAuth 授权不可用，换一枚 Personal Access Token 才能继续用账号功能。
+            </DialogDescription>
+          </div>
+        </div>
+
+        <div class="grid gap-5 px-5 py-4 sm:grid-cols-[215px_minmax(0,1fr)]">
+          <div class="border-border flex flex-col gap-2 rounded-xl border p-3">
+            <p class="text-sm font-semibold">为什么要更换 Token 登录？</p>
+            <p class="text-muted-foreground text-[11px] leading-relaxed">
+              当前使用 GitHub OAuth 授权登录。OAuth 的授权端点不支持浏览器跨域访问，只能经由服务器中转。
+            </p>
+            <p class="text-muted-foreground text-[11px] leading-relaxed">
+              更换为 Token 登录后，即可切换到直连。QQ 登录与匿名访问不支持直连。
+            </p>
+          </div>
+
+          <div class="flex flex-col gap-3">
+            <div class="grid gap-1.5">
+              <Label for="direct-pat">Personal Access Token</Label>
+              <Input
+                id="direct-pat"
+                v-model="patValue"
+                type="password"
+                placeholder="ghp_… 或 github_pat_…"
+                @keyup.enter="submitDirectPat"
+              />
+            </div>
+            <Button as-child variant="outline" class="gap-2">
+              <a :href="PAT_CREATE_URL" target="_blank" rel="noopener">
+                <IconExternalLink class="size-4" />
+                打开 GitHub 创建 Token
+              </a>
+            </Button>
+            <!-- text-pretty：让浏览器换行时避免末行只剩一两个字（孤字） -->
+            <p class="text-muted-foreground text-[11px] leading-relaxed text-pretty">
+              已自动勾选所需权限（public_repo 与 read:user）。
+              切换后想恢复授权登录时，退出 Token 登录并重新授权即可。
+            </p>
+          </div>
+        </div>
+
+        <!-- 按钮自成一条：灰底 + 顶部分隔线，与退出登录那份同款 -->
+        <div class="border-border bg-muted/70 border-t px-5 py-4">
+          <div class="grid w-full grid-cols-2 gap-2">
+            <AlertDialogCancel class="h-8 rounded-md px-3 text-sm font-medium">
+              取消
+            </AlertDialogCancel>
+            <Button
+              class="h-8 rounded-md px-3 text-sm font-semibold"
+              :disabled="directPatLoading || !patValue.trim()"
+              @click="submitDirectPat"
+            >
+              <IconLoader v-if="directPatLoading" class="size-3.5 animate-spin" />
+              {{ directPatLoading ? '校验中…' : '切换并登录' }}
+            </Button>
+          </div>
+        </div>
+      </AlertDialogContent>
+    </AlertDialog>
+
+
 
     <!-- 退出登录二次确认 -->
     <AlertDialog v-model:open="logoutConfirmOpen">

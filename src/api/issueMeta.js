@@ -4,7 +4,7 @@
  * 前端只负责把当前身份的令牌带上。
  */
 import { DEFAULT_PROXY_BASE } from '@/config/github'
-import { getProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, clearApiCache, errorText } from '@/api/github'
+import { effectiveProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, clearApiCache, errorText } from '@/api/github'
 import { getQqToken } from '@/api/qqAuth'
 
 function identityToken() {
@@ -16,7 +16,8 @@ function identityToken() {
 export async function deleteIssue(number) {
   const token = identityToken()
   if (!token) throw new Error('请先登录')
-  const root = (getProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
+  // 删除只有中转提供；直连模式下回落到默认节点
+  const root = (effectiveProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
   if (!root) throw new Error('没有配置中转地址')
 
   let res
@@ -41,7 +42,8 @@ export async function deleteIssue(number) {
 export async function updateIssueMeta(number, patch) {
   const token = identityToken()
   if (!token) throw new Error('请先登录')
-  const root = (getProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
+  // 元数据写入只有中转提供；直连模式下回落到默认节点
+  const root = (effectiveProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
   if (!root) throw new Error('没有配置中转地址')
 
   let res

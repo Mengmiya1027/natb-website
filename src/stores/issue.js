@@ -10,12 +10,20 @@ import {
   setCachedUser,
   getProxyBase,
   setProxyBase,
+  getConnectionMode,
+  setConnectionMode,
   getRateLimit,
   GitHubError,
   onTokenCleared,
   onCredentialExpired,
   reportLoginSeen,
+  clearApiCache,
+  getAuthMethod,
+  setAuthMethod,
+  inferAuthMethod,
+  initToken,
 } from '@/api/github'
+import { DEFAULT_PROXY_BASE } from '@/config/github'
 import { startDeviceFlow, pollDeviceToken, isDeviceFlowAvailable } from '@/api/oauth'
 import { fetchGhIdentity } from '@/api/link'
 import { avatarUrlOf, directAvatarUrl, fetchProfiles } from '@/api/qqProfile'
@@ -45,6 +53,8 @@ function setupIssue() {
   const permission = ref('')
 
   const isLoggedIn = computed(() => Boolean(user.value && token.value))
+  /** 'oauth' | 'pat' | ''：登录凭据从哪来，个人中心据此区分展示 */
+  const authMethod = ref(getAuthMethod())
 
   /** 站点管理员：仓库拥有者固定为 admin，其余看 GitHub 的实时权限 */
   const isOwner = computed(() => OWNER_LOGINS.includes(user.value?.login))
@@ -215,6 +225,10 @@ function setupIssue() {
   const canWrite = computed(() => writeMode.value !== 'none')
 
   async function bootstrap() {
+    /* 凭据落盘时是加密的：先解一次，token.value 才是可用的明文。
+     * 老版本存的是明文，initToken 会当场把它升级成密文。 */
+    await initToken()
+    token.value = getToken()
     if (!token.value) {
       authState.value = 'idle'
       return
@@ -235,6 +249,16 @@ function setupIssue() {
       user.value = me
       setCachedUser(me)
       setToken(token.value)
+      /* 老会话没记过来源：按 token 前缀反推。
+       * GitHub 的凭据前缀是稳定的（gho_ = OAuth，ghp_/github_pat_ = PAT），
+       * 比"一律当 PAT"准确得多——认错会让个人中心显示错误信息。 */
+      if (!authMethod.value) {
+        const inferred = inferAuthMethod(token.value)
+        if (inferred) {
+          setAuthMethod(inferred)
+          authMethod.value = inferred
+        }
+      }
       authState.value = 'ok'
       await refreshPermission()
       await refreshGhLink()
@@ -274,14 +298,22 @@ function setupIssue() {
     }
   }
 
-  /** 直接粘贴 Personal Access Token 登录（无中转时的降级路径） */
-  async function loginWithToken(raw) {
+  /**
+   * 直接粘贴 Personal Access Token 登录。
+   *
+   * method 记录这枚凭据从哪来：'oauth' 是 Device Flow 换出来的，'pat' 是用户自己粘贴的。
+   * 个人中心要据此区分「OAuth 授权」与「Token」，用户才知道自己能不能切直连。
+   */
+  async function loginWithToken(raw, method = 'pat') {
     const value = String(raw || '').trim()
     if (!value) throw new Error('请填写 Personal Access Token')
     authState.value = 'loading'
     authError.value = ''
     const previous = token.value
+    const previousMethod = authMethod.value
     setToken(value)
+    setAuthMethod(method)
+    authMethod.value = method
     token.value = value
     try {
       const me = await githubApi.getMe()
@@ -297,6 +329,8 @@ function setupIssue() {
       return me
     } catch (err) {
       setToken(previous)
+      setAuthMethod(previousMethod)
+      authMethod.value = previousMethod
       token.value = previous
       authState.value = 'error'
       authError.value = err?.message || String(err)
@@ -330,7 +364,7 @@ function setupIssue() {
 
       const res = await pollDeviceToken(flow.deviceCode)
       if (res.access_token) {
-        await loginWithToken(res.access_token)
+        await loginWithToken(res.access_token, 'oauth')
         return user.value
       }
       if (res.error === 'authorization_pending') {
@@ -352,6 +386,7 @@ function setupIssue() {
   function logout() {
     clearToken()
     token.value = ''
+    authMethod.value = ''
     user.value = null
     permission.value = ''
     authState.value = 'idle'
@@ -391,10 +426,42 @@ function setupIssue() {
   /* ---------------- 加速中转 ---------------- */
 
   const proxyBase = ref(getProxyBase())
+  /** 'node' | 'custom' | 'direct'：决定 api.github.com 的流量走哪条路 */
+  const connectionMode = ref(getConnectionMode())
 
   function updateProxyBase(base) {
     setProxyBase(base)
     proxyBase.value = getProxyBase()
+  }
+
+  /**
+   * 切换连接方式。切到直连时地址照旧留着，切回来不用重填。
+   * 切换后清一次 GET 缓存，否则旧通道下缓存的响应会被当成新通道的结果。
+   */
+  function updateConnectionMode(mode) {
+    setConnectionMode(mode)
+    connectionMode.value = getConnectionMode()
+    clearApiCache()
+  }
+
+  /**
+   * 启动时的一次性校正：没有登录态就不该停留在直连/自定义上。
+   *
+   * 光有 UI 层的 watch 不够——store 的初始值是在模块求值时就定下的，
+   * 而 watch 只有在 isLoggedIn 真正翻转时才跑。于是「上次开了直连、这次带着
+   * 过期凭据进来」的会话会先以直连状态渲染一轮（登录面板因此降级成 PAT 提示），
+   * 等 bootstrap 发现自己没登录才纠正，用户看到的就是一闪而过的错态。
+   * 这里在建 store 时就把结论定下来，比任何 watch 都早。
+   */
+  function reconcileConnectionOnBoot() {
+    if (isLoggedIn.value) return
+    if (connectionMode.value === 'node' && proxyBase.value === DEFAULT_PROXY_BASE) return
+    setConnectionMode('node')
+    setProxyBase(DEFAULT_PROXY_BASE)
+    connectionMode.value = getConnectionMode()
+    proxyBase.value = getProxyBase()
+    clearApiCache()
+    return true
   }
 
   /* ---------------- 限流 ---------------- */
@@ -565,6 +632,7 @@ function setupIssue() {
     isOwner,
     canManage,
     canWrite,
+    authMethod,
     qqUser,
     qqToken,
     qqBanned,
@@ -604,6 +672,9 @@ function setupIssue() {
     logout,
     proxyBase,
     updateProxyBase,
+    connectionMode,
+    updateConnectionMode,
+    reconcileConnectionOnBoot,
     rate,
     syncRate,
     themeMode,
@@ -622,6 +693,12 @@ function setupIssue() {
  * 每份实例各注册一遍就会在 401 时重复弹提示、并让登录态分裂成互不同步的多份。 */
 let instance = null
 export function useIssueStore() {
-  if (!instance) instance = reactive(setupIssue())
+  if (!instance) {
+    instance = reactive(setupIssue())
+    /* 建实例的这一刻就校正连接方式：此时还没有任何组件挂载，
+     * 比 onMounted 里的 bootstrap() 早整整一轮渲染，
+     * 未登录会话不会先以直连状态画一遍再被纠正。 */
+    instance.reconcileConnectionOnBoot()
+  }
   return instance
 }

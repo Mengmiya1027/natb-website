@@ -17,12 +17,17 @@ import { startDeviceFlow, pollDeviceToken } from '@/api/oauth'
 import { sendCode as sendQqCode, verifyCodeOnly } from '@/api/qqAuth'
 import { bindAccounts } from '@/api/link'
 import { DEFAULT_PROXY_BASE } from '@/config/github'
-import { getProxyBase } from '@/api/github'
+import { effectiveProxyBase } from '@/api/github'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
-import { Badge } from '@/components/ui/badge'
+import {
+  InputOTP,
+  InputOTPGroup,
+  InputOTPSeparator,
+  InputOTPSlot,
+} from '@/components/ui/input-otp'
 import {
   Dialog,
   DialogContent,
@@ -35,6 +40,10 @@ import IconMail from '~icons/lucide/mail'
 import IconLink from '~icons/lucide/link-2'
 import IconShieldAlert from '~icons/lucide/shield-alert'
 import IconCircleAlert from '~icons/lucide/circle-alert'
+import IconLoader from '~icons/lucide/loader'
+import IconExternalLink from '~icons/lucide/external-link'
+import IconCopy from '~icons/lucide/copy'
+import IconCheck from '~icons/lucide/check'
 
 const props = defineProps({
   open: Boolean,
@@ -48,6 +57,22 @@ const store = useIssueStore()
 const step = ref('auth')
 const busy = ref(false)
 const error = ref('')
+
+/** 与登录面板同款：复制验证码后 1.5 秒把图标换回来 */
+const copied = ref(false)
+let copiedTimer = 0
+async function copyText(text) {
+  try {
+    await navigator.clipboard.writeText(text)
+    copied.value = true
+    window.clearTimeout(copiedTimer)
+    copiedTimer = window.setTimeout(() => {
+      copied.value = false
+    }, 1500)
+  } catch {
+    toast.error('复制失败，请手动选中验证码')
+  }
+}
 
 /* ---------------- GitHub 侧：设备授权 ---------------- */
 const ghFlow = ref(null)
@@ -83,6 +108,7 @@ const qqCanVerify = computed(
 )
 
 const isBindGithub = computed(() => props.mode === 'bind-github')
+
 
 /** 现在站在哪一侧 */
 const mySide = computed(() =>
@@ -133,7 +159,8 @@ function close() {
 /* ---------------- 第一步：证明另一侧归你 ---------------- */
 
 async function whoIsThisGh(token) {
-  const root = (getProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
+  // 绑定接口只有中转提供
+  const root = (effectiveProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
   const res = await fetch(root + '/gh/user', {
     headers: { Authorization: 'Bearer ' + token, Accept: 'application/vnd.github+json' },
   })
@@ -277,138 +304,213 @@ async function confirmBind() {
         </div>
         <div class="min-w-0 translate-y-px">
           <DialogTitle class="text-base leading-none">绑定账号</DialogTitle>
-          <DialogDescription class="mt-0.5 text-xs leading-relaxed">
+          <DialogDescription class="mt-0.5">
             绑定后两个账号视为同一个人，以 GitHub 身份为准。
           </DialogDescription>
         </div>
       </div>
 
-      <!-- 第一步：授权 -->
-      <div v-if="step === 'auth'" class="flex flex-col gap-4 px-5 py-4">
-        <p class="text-muted-foreground text-xs leading-relaxed">
-          先证明另一个账号确实归你。这一步拿到的凭据不会替换当前的登录状态。
-        </p>
-
-        <!-- 当前是 QQ，绑 GitHub -->
-        <template v-if="isBindGithub">
-          <div v-if="!ghFlow" class="flex flex-col gap-2">
-            <Button class="w-full gap-2" :disabled="busy" @click="startGithubAuth">
-              <IconGitHub class="size-4" />
-              {{ busy ? '正在获取授权码…' : '用 GitHub 账号授权' }}
-            </Button>
-          </div>
-          <div v-else class="flex flex-col gap-3">
-            <div class="bg-muted/60 rounded-lg px-3 py-2.5 text-center">
-              <p class="text-muted-foreground text-[11px]">在 GitHub 页面输入这个码</p>
-              <p class="mt-1 font-mono text-lg font-semibold tracking-[0.2em]">{{ ghFlow.userCode }}</p>
+      <!-- 内容区：与登录面板右栏同一套写法，说明在上、表单居中、按钮沉到栏底 -->
+      <div class="px-5 py-4">
+        <!-- 第一步：授权 -->
+        <div v-if="step === 'auth'" class="flex min-h-[210px] flex-col gap-3">
+          <!-- 当前是 QQ，绑 GitHub -->
+          <template v-if="isBindGithub">
+            <div v-if="!ghFlow" class="flex flex-1 flex-col gap-3">
+              <p class="text-muted-foreground text-sm leading-relaxed">
+                点击下面的按钮，我们会给出一串 8 位验证码，在 GitHub 页面输入即可完成授权。
+              </p>
+              <div
+                v-if="error"
+                class="border-destructive/25 bg-destructive/5 text-destructive flex items-center gap-2 rounded-lg border px-3 py-2.5"
+              >
+                <IconCircleAlert class="size-3.5 shrink-0" />
+                <p class="text-[12.5px] leading-relaxed">{{ error }}</p>
+              </div>
+              <div class="mt-auto grid grid-cols-2 gap-2">
+                <Button variant="outline" class="w-full" @click="close">取消</Button>
+                <Button class="w-full gap-2" :disabled="busy" @click="startGithubAuth">
+                  <IconGitHub class="size-4" />
+                  {{ busy ? '获取中…' : '获取验证码' }}
+                </Button>
+              </div>
             </div>
-            <a
-              :href="ghFlow.verificationUri"
-              target="_blank"
-              rel="noopener"
-              class="text-primary text-center text-xs underline underline-offset-2"
-            >
-              打开 GitHub 授权页面
-            </a>
-            <p class="text-muted-foreground text-center text-[11px]">授权完成后本窗口会自动继续</p>
-          </div>
-        </template>
+            <div v-else class="flex flex-1 flex-col gap-2">
+              <p class="text-muted-foreground text-sm">在 GitHub 中输入下面这串验证码：</p>
+              <div
+                class="bg-muted/60 flex items-center justify-between gap-2 rounded-lg border border-dashed px-3 py-2.5"
+              >
+                <span class="font-mono text-xl font-semibold tracking-[0.14em]">{{ ghFlow.userCode }}</span>
+                <Button
+                  variant="ghost"
+                  size="icon"
+                  class="size-8"
+                  :title="copied ? '已复制' : '复制验证码'"
+                  @click="copyText(ghFlow.userCode)"
+                >
+                  <component
+                    :is="copied ? IconCheck : IconCopy"
+                    :key="copied ? 'check' : 'copy'"
+                    class="copy-pop size-4"
+                    :class="copied ? 'text-emerald-500' : ''"
+                  />
+                </Button>
+              </div>
+              <div class="text-muted-foreground flex flex-1 items-center justify-center gap-2 text-xs">
+                <IconLoader class="size-3.5 animate-spin" />
+                等待授权… 本窗口会自动继续
+              </div>
+              <Button as-child variant="outline" class="w-full gap-2">
+                <a :href="ghFlow.verificationUri" target="_blank" rel="noopener">
+                  <IconExternalLink class="size-4" />
+                  打开 GitHub 验证页面
+                </a>
+              </Button>
+              <div
+                v-if="error"
+                class="border-destructive/25 bg-destructive/5 text-destructive flex items-center gap-2 rounded-lg border px-3 py-2.5"
+              >
+                <IconCircleAlert class="size-3.5 shrink-0" />
+                <p class="text-[12.5px] leading-relaxed">{{ error }}</p>
+              </div>
+              <Button variant="secondary" size="sm" class="w-full" @click="close">取消</Button>
+            </div>
+          </template>
 
-        <!-- 当前是 GitHub，绑 QQ -->
-        <template v-else>
-          <div class="flex flex-col gap-1.5">
-            <Label for="bind-email" class="text-xs text-muted-foreground">QQ 邮箱</Label>
-            <div class="flex gap-2">
-              <Input
-                id="bind-email"
-                v-model="qqEmail"
-                placeholder="12345678@qq.com"
-                class="flex-1"
-                inputmode="email"
-                autocomplete="email"
-                @input="error = ''"
-              />
-              <Button class="shrink-0" :disabled="!qqCanSend" @click="sendQqMail">
-                {{ qqSending ? '发送中…' : qqCooldown > 0 ? qqCooldown + 's' : '发验证码' }}
+          <!-- 当前是 GitHub，绑 QQ -->
+          <template v-else>
+            <h3 class="text-[17px] font-bold tracking-tight">验证 QQ 邮箱</h3>
+            <p class="text-muted-foreground text-xs leading-relaxed">
+              先证明这个邮箱确实归你。只收 @qq.com 与 @foxmail.com，验证码 10 分钟内有效。
+            </p>
+
+            <div class="flex flex-col gap-1.5">
+              <Label for="bind-email" class="text-xs text-muted-foreground">QQ 邮箱</Label>
+              <div class="flex gap-2">
+                <Input
+                  id="bind-email"
+                  v-model="qqEmail"
+                  placeholder="12345678@qq.com"
+                  class="flex-1"
+                  inputmode="email"
+                  autocomplete="email"
+                  @input="error = ''"
+                />
+                <Button variant="outline" class="shrink-0" :disabled="!qqCanSend" @click="sendQqMail">
+                  {{ qqSending ? '发送中…' : qqCooldown > 0 ? qqCooldown + 's' : '获取验证码' }}
+                </Button>
+              </div>
+            </div>
+
+            <div class="flex flex-col gap-1.5">
+              <Label for="bind-code" class="text-xs text-muted-foreground">验证码</Label>
+              <InputOTP v-model="qqCode" :maxlength="6" class="w-full">
+                <InputOTPGroup class="flex-1">
+                  <InputOTPSlot :index="0" class="h-12 w-auto flex-1 font-mono text-lg font-semibold tabular-nums" />
+                  <InputOTPSlot :index="1" class="h-12 w-auto flex-1 font-mono text-lg font-semibold tabular-nums" />
+                  <InputOTPSlot :index="2" class="h-12 w-auto flex-1 font-mono text-lg font-semibold tabular-nums" />
+                </InputOTPGroup>
+                <InputOTPSeparator />
+                <InputOTPGroup class="flex-1">
+                  <InputOTPSlot :index="3" class="h-12 w-auto flex-1 font-mono text-lg font-semibold tabular-nums" />
+                  <InputOTPSlot :index="4" class="h-12 w-auto flex-1 font-mono text-lg font-semibold tabular-nums" />
+                  <InputOTPSlot :index="5" class="h-12 w-auto flex-1 font-mono text-lg font-semibold tabular-nums" />
+                </InputOTPGroup>
+              </InputOTP>
+            </div>
+
+            <div
+              v-if="error"
+              class="border-destructive/25 bg-destructive/5 text-destructive flex items-center gap-2 rounded-lg border px-3 py-2.5"
+            >
+              <IconCircleAlert class="size-3.5 shrink-0" />
+              <p class="text-[12.5px] leading-relaxed">{{ error }}</p>
+            </div>
+
+            <div class="mt-auto grid grid-cols-2 gap-2">
+              <Button variant="outline" class="w-full" @click="close">取消</Button>
+              <Button class="w-full gap-2" :disabled="!qqCanVerify" @click="verifyQq">
+                <IconMail class="size-4" />
+                {{ busy ? '验证中…' : '验证邮箱' }}
               </Button>
             </div>
-            <p class="text-muted-foreground text-[11px]">
-              只支持 @qq.com 与 @foxmail.com。
+          </template>
+        </div>
+
+        <!-- 第二步：确认。两个账号并排，下面逐条列出后果 -->
+        <div v-else class="flex min-h-[210px] flex-col gap-3">
+          <div class="flex items-center justify-center gap-3">
+            <div
+              class="border-border flex min-w-0 flex-1 flex-col items-center gap-1 rounded-xl border px-3 py-3"
+            >
+              <component
+                :is="mySide.icon === 'gh' ? IconGitHub : IconMail"
+                class="text-muted-foreground size-4"
+              />
+              <p class="w-full truncate text-center text-xs font-medium">{{ mySide.title }}</p>
+              <p class="text-muted-foreground w-full truncate text-center text-[10px]">{{ mySide.sub }}</p>
+            </div>
+            <IconLink class="text-muted-foreground size-4 shrink-0" />
+            <div
+              class="border-border flex min-w-0 flex-1 flex-col items-center gap-1 rounded-xl border px-3 py-3"
+            >
+              <component
+                :is="otherSide.icon === 'gh' ? IconGitHub : IconMail"
+                class="text-muted-foreground size-4"
+              />
+              <p class="w-full truncate text-center text-xs font-medium">{{ otherSide.title }}</p>
+              <p class="text-muted-foreground w-full truncate text-center text-[10px]">{{ otherSide.sub }}</p>
+            </div>
+          </div>
+
+          <div class="border-border bg-muted/40 flex flex-col gap-1.5 rounded-xl border px-3 py-2.5">
+            <p class="flex items-center gap-1.5 text-xs font-medium">
+              <IconShieldAlert class="size-3.5" />
+              确认前请读完这几条
             </p>
+            <ul class="text-muted-foreground flex list-disc flex-col gap-1 pl-4 text-[11px] leading-relaxed">
+              <li>绑定后以 <span class="text-foreground font-medium">GitHub 账号</span> 为准：显示名、头像、权限都取它。</li>
+              <li>以后用 QQ 登录，身份就是那个 GitHub 账号：权限、封禁、署名全按它算。</li>
+              <li>用 QQ 登录照样能发帖、评论、打标签，不需要在这台设备上再登录一次 GitHub。</li>
+              <li>任一账号被封禁，两个都算被封——所以才不允许绑已被封的账号。</li>
+            </ul>
           </div>
 
-          <div class="flex flex-col gap-1.5">
-            <Label for="bind-code" class="text-xs text-muted-foreground">验证码</Label>
-            <Input id="bind-code" v-model="qqCode" maxlength="6" placeholder="6 位数字" />
+          <div
+            v-if="error"
+            class="border-destructive/25 bg-destructive/5 text-destructive flex items-center gap-2 rounded-lg border px-3 py-2.5"
+          >
+            <IconCircleAlert class="size-3.5 shrink-0" />
+            <p class="text-[12.5px] leading-relaxed">{{ error }}</p>
           </div>
 
-          <Button class="w-full gap-2" :disabled="!qqCanVerify" @click="verifyQq">
-            <IconMail class="size-4" />
-            {{ busy ? '验证中…' : '验证邮箱' }}
-          </Button>
-        </template>
-
-        <div
-          v-if="error"
-          class="border-destructive/25 bg-destructive/5 text-destructive flex items-center gap-2 rounded-lg border px-3 py-2.5"
-        >
-          <IconCircleAlert class="size-3.5 shrink-0" />
-          <p class="text-[12.5px] leading-relaxed">{{ error }}</p>
-        </div>
-      </div>
-
-      <!-- 第二步：确认 -->
-      <div v-else class="flex flex-col gap-4 px-5 py-4">
-        <div class="flex items-center justify-center gap-3">
-          <div class="flex min-w-0 flex-1 flex-col items-center gap-1 rounded-lg border border-border px-3 py-2.5">
-            <component
-              :is="mySide.icon === 'gh' ? IconGitHub : IconMail"
-              class="text-muted-foreground size-4"
-            />
-            <p class="w-full truncate text-center text-xs font-medium">{{ mySide.title }}</p>
-            <p class="text-muted-foreground w-full truncate text-center text-[10px]">{{ mySide.sub }}</p>
-          </div>
-          <IconLink class="text-muted-foreground size-4 shrink-0" />
-          <div class="flex min-w-0 flex-1 flex-col items-center gap-1 rounded-lg border border-border px-3 py-2.5">
-            <component
-              :is="otherSide.icon === 'gh' ? IconGitHub : IconMail"
-              class="text-muted-foreground size-4"
-            />
-            <p class="w-full truncate text-center text-xs font-medium">{{ otherSide.title }}</p>
-            <p class="text-muted-foreground w-full truncate text-center text-[10px]">{{ otherSide.sub }}</p>
+          <div class="mt-auto grid grid-cols-2 gap-2">
+            <Button variant="outline" class="w-full" @click="step = 'auth'">上一步</Button>
+            <Button class="w-full gap-2" :disabled="busy" @click="confirmBind">
+              <IconLoader v-if="busy" class="size-4 animate-spin" />
+              {{ busy ? '绑定中…' : '确认绑定' }}
+            </Button>
           </div>
         </div>
-
-        <div class="border-border bg-muted/40 flex flex-col gap-1.5 rounded-lg border px-3 py-2.5">
-          <p class="flex items-center gap-1.5 text-xs font-medium">
-            <IconShieldAlert class="size-3.5" />
-            确认前请读完这几条
-          </p>
-          <ul class="text-muted-foreground flex list-disc flex-col gap-1 pl-4 text-[11px] leading-relaxed">
-            <li>绑定后以 <span class="text-foreground font-medium">GitHub 账号</span> 为准：显示名、头像、权限都取它。</li>
-            <li>以后用 QQ 登录，身份就是那个 GitHub 账号：权限、封禁、署名全按它算。</li>
-            <li>用 QQ 登录照样能发帖、评论、打标签，不需要在这台设备上再登录一次 GitHub。</li>
-            <li>任一账号被封禁，两个都算被封——所以才不允许绑已被封的账号。</li>
-            <li>一个 QQ 只能绑一个 GitHub，一个 GitHub 也只能绑一个 QQ。</li>
-          </ul>
-        </div>
-
-        <div
-          v-if="error"
-          class="border-destructive/25 bg-destructive/5 text-destructive flex items-center gap-2 rounded-lg border px-3 py-2.5"
-        >
-          <IconCircleAlert class="size-3.5 shrink-0" />
-          <p class="text-[12.5px] leading-relaxed">{{ error }}</p>
-        </div>
-      </div>
-
-      <div class="border-border flex items-center justify-between border-t px-5 py-3">
-        <Button variant="ghost" size="sm" @click="close">取消</Button>
-        <Button v-if="step === 'confirm'" size="sm" :disabled="busy" @click="confirmBind">
-          {{ busy ? '绑定中…' : '确认绑定' }}
-        </Button>
-        <Badge v-else variant="secondary" class="text-[10px]">第 1 步 / 共 2 步</Badge>
       </div>
     </DialogContent>
   </Dialog>
 </template>
+
+<style scoped>
+/* 复制成功时图标换成对勾并弹一下，与登录面板里的验证码复制保持一致 */
+.copy-pop {
+  animation: copy-pop 220ms cubic-bezier(0.32, 0.72, 0, 1);
+}
+
+@keyframes copy-pop {
+  from {
+    transform: scale(0.45);
+    opacity: 0;
+  }
+  to {
+    transform: scale(1);
+    opacity: 1;
+  }
+}
+</style>
