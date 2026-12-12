@@ -1,0 +1,35 @@
+/**
+ * BGMusic / BGMusicEd 的环境变量垫片。
+ *
+ * 这两个组件从 ZMdocs 的 VitePress 主题直接移植而来，样式里用的是 VitePress
+ * 的 --vp-* 与作者自定义的 --zm-* 变量。本站点没有这些变量，不补的话
+ * 颜色和模糊全部落空，面板会变成透明方块。
+ *
+ * 取值照抄 ZMdocs 的 styles/global/var.css 深色态，本站点本身就是深色，
+ * 所以只保留深色一套。
+ */
+
+/* 变量挂在两个组件的根节点上：BGMusic 是 .music-player-wrapper，
+ * BGMusicEd 的根类名见其模板。用 :where 降低优先级，方便页面再覆盖。 */
+:where(.music-player-wrapper, .music-ed-wrapper, .bgmusic-scope) {
+  /* 自定义背景层次：深色下是白色低透明度叠加 */
+  --zm-background-low: rgba(255, 255, 255, 0.08);
+  --zm-background-medium: rgba(255, 255, 255, 0.18);
+  --zm-background-high: rgba(255, 255, 255, 0.38);
+
+  /* 明暗叠加层 */
+  --zm-light-dark-verylow: rgb(255 255 255 / 0.1);
+  --zm-light-dark-low: rgb(255 255 255 / 0.2);
+  --zm-light-dark-medium: rgb(255 255 255 / 0.3);
+  --zm-light-dark-high: rgb(255 255 255 / 0.4);
+  --zm-ghost-light-dark: rgb(255 255 255 / 0.06);
+
+  /* 毛玻璃 */
+  --zm-backdrop-blur-medium: blur(12px) saturate(180%);
+
+  /* VitePress 基础色，映射到本站点已有的语义色 */
+  --vp-c-bg-elv: var(--natb-card, #232028);
+  --vp-c-text-1: var(--natb-foreground, #f4f6ff);
+  --vp-c-text-2: rgba(226, 233, 255, 0.72);
+  --vp-c-brand-1: var(--natb-brand, #8b7bff);
+}

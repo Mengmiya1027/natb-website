@@ -10,6 +10,9 @@ import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAnimationStore } from '@/stores/animation'
 import PillNav from './vue-bits/PillNav.vue'
+import NavTrailingIsland from './NavTrailingIsland.vue'
+import BGMusic from './bgmusic/BGMusic.vue'
+import { currentSong } from '@/utils/lyricStore'
 
 const props = defineProps({
   /** 当前站内页，用来给对应条目点亮墨点 */
@@ -18,8 +21,15 @@ const props = defineProps({
 
 const DOWNLOAD_URL = 'https://qm.qq.com/q/Cb2vLZtsZ4'
 
+/* 顶栏占位收缩进度 0~1：重心补偿量按它逐帧跟着走，
+ * 不用布尔开关，否则补偿会在展开/收起的瞬间抢跑。 */
+const trailingCollapse = ref(0)
+
 // 跟随 base，子路径部署也能取到 public 下的图标
 const brandIcon = import.meta.env.BASE_URL + 'natb-icon.png'
+
+/* 收起态那颗圆显示当前歌曲的封面，没在放歌时退回站点图标 */
+const trailingIcon = computed(() => currentSong.value?.cover || brandIcon)
 
 const store = useAnimationStore()
 
@@ -118,7 +128,7 @@ function onLogoClick(event) {
     :inert="!shown"
     @click.capture="onLogoClick"
   >
-    <div class="dock">
+    <div class="dock" :style="{ '--trailing-shift': `${trailingCollapse * 4}px` }">
       <PillNav
         :logo="brandIcon"
         logo-alt="NATB"
@@ -133,10 +143,13 @@ function onLogoClick(event) {
         @item-click="onItemClick"
       >
         <template #trailing>
-          <!-- 右侧圆形占位：位置先留着，将来换图只改这一段 -->
-          <span class="nav-placeholder">
-            <img :src="brandIcon" alt="" draggable="false" />
-          </span>
+          <!-- 右端灵动岛：点开由 NavTrailingIsland 接管，形变算法来自 FlClash 的弹出菜单 -->
+          <NavTrailingIsland label="快捷面板" :icon="trailingIcon" @collapse="trailingCollapse = $event">
+            <!-- 打开歌单编辑器前先把面板收起来：编辑器是全屏弹窗 -->
+            <template #default="{ close }">
+              <BGMusic :on-before-open-editor="close" />
+            </template>
+          </NavTrailingIsland>
         </template>
       </PillNav>
     </div>
@@ -202,6 +215,16 @@ function onLogoClick(event) {
   pointer-events: auto;
 }
 
+/* 灵动岛展开时，右端占位收到 0，但父级 flex 的 gap 仍占着一份空隙，
+ * 而左端 logo 紧贴内边距 —— 内容重心因此左移 4px（实测左空隙 0、右 9）。
+ * 整条胶囊往右补半个差值，让内容回到视口中心。 */
+/* 位移量由 --trailing-shift 逐帧写入，不再用 CSS transition：
+ * 过渡会和面板自己的弹簧各跑各的，一个先动一个后动，看着就是瞬移。 */
+.dock :deep(.pill-nav) {
+  transform: translateX(var(--trailing-shift, 0px));
+  /* 不加 transition：位移每帧由弹簧写入，CSS 再插值一次就会滞后、产生拖影 */
+}
+
 /* 右侧占位圆：尺寸与 logo 圆同源（--pn-h），玻璃底 + 一圈内高光也与 logo 胶囊一致 */
 .nav-placeholder {
   position: relative;
@@ -232,5 +255,30 @@ function onLogoClick(event) {
   height: calc(100% - 8px);
   border-radius: 999px;
   object-fit: cover;
+}
+
+/* ── 灵动岛里的面板内容 ──
+ * 这些类名落在 Teleport 出去的节点上，而 <style scoped> 只会给本模板里的元素
+ * 打 data 属性 —— teleport 的内容仍是本组件渲染的，作用域属性照样带着，所以能命中。 */
+.island-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  color: var(--pn-strong, #f4f4f5);
+}
+
+.island-panel__title {
+  margin: 0;
+  font-family: Archive, serif;
+  font-size: 15px;
+  font-weight: 1000;
+  letter-spacing: 0.04em;
+}
+
+.island-panel__hint {
+  margin: 0;
+  color: var(--pn-text, rgba(244, 244, 245, 0.64));
+  font-size: 12px;
+  line-height: 1.55;
 }
 </style>

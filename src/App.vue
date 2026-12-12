@@ -8,6 +8,7 @@
 import { computed } from 'vue'
 import { useRoute, RouterView } from 'vue-router'
 import NavBar from '@/components/NavBar.vue'
+import '@/styles/bgmusic-vars.css'
 
 const route = useRoute()
 
