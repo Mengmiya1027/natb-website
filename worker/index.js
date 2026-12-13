@@ -16,9 +16,15 @@
 const GITHUB_API = 'https://api.github.com'
 const GITHUB_OAUTH = 'https://github.com/login/oauth'
 
-/** 允许的站点来源。部署后把你的 Pages 域名填进来；* 是本地开发兜底 */
+/**
+ * 允许的站点来源，env.ALLOWED_ORIGINS 缺席时的兜底。
+ * 站点每多一个域名都要同步加进来（Pages 默认域、自定义域），
+ * 否则那个域名下所有请求都会被浏览器按 CORS 挡掉。* 表示放开全部。
+ */
 const DEFAULT_ORIGINS = [
   'https://mengmiya1027.github.io',
+  'https://natb-website.pages.dev',
+  'https://new.natb.top',
   'http://localhost:5173',
   'http://127.0.0.1:5173',
 ]
@@ -535,8 +541,14 @@ async function handleIssueMeta(env, request, url, match) {
       )
     }
   } else {
+    // 必须带 Bearer：raw 上面已经把前缀剥掉了，裸 token 塞进 Authorization 会被 GitHub 一律判 401。
+    // 那 401 再被前端当成「你的登录失效」，就会把一个好端端的 token 清掉。
     const meRes = await fetch('https://api.github.com/user', {
-      headers: { Authorization: raw, Accept: 'application/vnd.github+json', 'User-Agent': 'natb-issue-proxy' },
+      headers: {
+        Authorization: 'Bearer ' + raw,
+        Accept: 'application/vnd.github+json',
+        'User-Agent': 'natb-issue-proxy',
+      },
     })
     if (meRes.status === 401) return json({ error: 'token_invalid', message: 'GitHub 登录已失效' }, 401, origin, env)
     if (!meRes.ok) return json({ error: 'github_unreachable' }, 502, origin, env)
@@ -977,7 +989,12 @@ async function callerIsAdmin(env, login, token) {
     const res = await fetch(
       'https://api.github.com/repos/' + QQ_REPO + '/collaborators/' + encodeURIComponent(login) + '/permission',
       {
-        headers: { Authorization: token, Accept: 'application/vnd.github+json', 'User-Agent': 'natb-issue-proxy' },
+        // 同上：这里是裸 token，必须补 Bearer 前缀，否则查谁都是 401、管理员永远判不出来
+        headers: {
+          Authorization: 'Bearer ' + token,
+          Accept: 'application/vnd.github+json',
+          'User-Agent': 'natb-issue-proxy',
+        },
       },
     )
     if (!res.ok) return false

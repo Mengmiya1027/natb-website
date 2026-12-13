@@ -22,6 +22,14 @@ import {
   setAuthMethod,
   inferAuthMethod,
   initToken,
+  getEffectiveToken,
+  hasExpiredNotice,
+  markExpiredNotice,
+  clearExpiredNotice,
+  setRefreshToken,
+  clearRefreshToken,
+  setTokenExpiresAt,
+  flushCredentialWrites,
 } from '@/api/github'
 import { DEFAULT_PROXY_BASE } from '@/config/github'
 import { startDeviceFlow, pollDeviceToken, isDeviceFlowAvailable } from '@/api/oauth'
@@ -233,13 +241,16 @@ function setupIssue() {
       authState.value = 'idle'
       return
     }
+    /* 这次会话拿到的凭据留在手边：请求被判 401 时 gh() 会先 clearToken()，
+     * 之后 token.value 已经是空串，再拿它去标记"哪枚凭据失效过"就认错人了。 */
+    const sessionToken = token.value
     authState.value = 'loading'
     try {
       const me = await githubApi.getMe()
       // 凭据在请求途中被判失效（gh 里已经通知过）：重试是匿名的，
       // 兜底回来的身份不能当成「登录成功」，否则界面会显示一个假账号
       if (!token.value) {
-        applyCredentialExpired('gh')
+        applyCredentialExpired('gh', sessionToken)
         return
       }
       // 老会话也补报一次（中转那边一天只落一次盘），免得早先登录的人永远不进名单
@@ -265,7 +276,7 @@ function setupIssue() {
     } catch (err) {
       if (err instanceof GitHubError && err.status === 401) {
         // 进页面就发现凭据失效：与写操作走同一套反应
-        applyCredentialExpired('gh')
+        applyCredentialExpired('gh', sessionToken)
         return
       }
       authState.value = 'error'
@@ -304,22 +315,35 @@ function setupIssue() {
    * method 记录这枚凭据从哪来：'oauth' 是 Device Flow 换出来的，'pat' 是用户自己粘贴的。
    * 个人中心要据此区分「OAuth 授权」与「Token」，用户才知道自己能不能切直连。
    */
-  async function loginWithToken(raw, method = 'pat') {
+  async function loginWithToken(raw, method = 'pat', grant = null) {
     const value = String(raw || '').trim()
     if (!value) throw new Error('请填写 Personal Access Token')
     authState.value = 'loading'
     authError.value = ''
     const previous = token.value
     const previousMethod = authMethod.value
+    /* grant 是换 token 的整个响应体：Device Flow 那边会一并带回 refresh_token
+     * 与 expires_in。存下来才能在 8 小时后静默续期，不必让用户重新授权。 */
+    if (grant?.refresh_token) setRefreshToken(grant.refresh_token)
+    if (grant?.expires_in) setTokenExpiresAt(Date.now() + Number(grant.expires_in) * 1000)
+    else if (method === 'pat') {
+      // PAT 本身不按小时过期，清掉可能残留的续期信息
+      clearRefreshToken()
+    }
     setToken(value)
     setAuthMethod(method)
     authMethod.value = method
     token.value = value
     try {
       const me = await githubApi.getMe()
+      /* 先等凭据真正写进存储，再宣布登录成功：用户看到成功的下一秒就可能关掉浏览器，
+       * 那时密文还在异步队列里，下次打开读不到任何东西——和"掉了登录"无法分辨。 */
+      await flushCredentialWrites()
       user.value = me
       setCachedUser(me)
       authState.value = 'ok'
+      // 换了一枚能用的凭据：上一次的「已提醒失效」作废，将来它再失效要重新提醒
+      clearExpiredNotice()
       // 让中转记一笔「这个人来登录过」，管理面板才看得见没发过言的账号
       reportLoginSeen(value).then((at) => {
         if (at) ghJoinedAt.value = at
@@ -364,7 +388,8 @@ function setupIssue() {
 
       const res = await pollDeviceToken(flow.deviceCode)
       if (res.access_token) {
-        await loginWithToken(res.access_token, 'oauth')
+        // 整个响应交给 loginWithToken：里面还有 refresh_token 与 expires_in
+        await loginWithToken(res.access_token, 'oauth', res)
         return user.value
       }
       if (res.error === 'authorization_pending') {
@@ -402,10 +427,23 @@ function setupIssue() {
    * 不要把「等你重新登录」丢给用户自己去菜单里找 —— 他那会儿正卡在一片失败里。
    * 进页面时发现失效也走这里：那条路径没有调用方会弹提示，不在这里说一声就是静默掉线。 */
   let lastExpiredAt = 0
-  function applyCredentialExpired(who) {
+  function applyCredentialExpired(who, usedCredential = '') {
     const qq = who === 'qq'
+    /* 取"这次失效的是哪一枚凭据"：优先用调用方传进来的那枚，它才是刚被 GitHub 判死的。
+     * 事后再问 getEffectiveToken() 就晚了——本地那份可能已经被 clearToken 清掉，
+     * 读到的会是别的凭据（开发环境的兜底 token），标记就记错对象，下次真失效反而不提醒。 */
+    const credential = qq ? '' : String(usedCredential || getEffectiveToken() || '')
+    /* 同一枚凭据已经提醒过：安静登出，不再弹登录框、不再弹提示。
+     * 清不过来的凭据只有一种——编译进包里的兜底 token，它每次刷新都会再来一遍 401。 */
+    const alreadyNoticed = !qq && hasExpiredNotice(credential)
+
     if (qq) logoutQq()
     else logout()
+
+    if (alreadyNoticed) return
+
+    if (!qq && credential) markExpiredNotice(credential)
+
     authOpen.value = true
     // 一次失效会被多条并发请求各报一遍，1.5 秒内只提示一次
     const now = Date.now()

@@ -3,9 +3,11 @@ main = "index.js"
 compatibility_date = "2025-01-01"
 
 # 允许的站点来源，逗号分隔。留空则用脚本内的默认列表。
-# 三个都要留：github.io 是线上，两个 localhost 是本地开发（缺 127.0.0.1 时本地整页取不到数据）
+# 站点每多一个域名都要加进来：漏一个，那个域名下整页取不到数据，控制台只剩 CORS 报错。
+# github.io 是旧线上地址，pages.dev 是 Pages 默认域，new.natb.top 是自定义域，
+# 两个 localhost 是本地开发（缺 127.0.0.1 时本地整页取不到数据）。
 [vars]
-ALLOWED_ORIGINS = "https://mengmiya1027.github.io,http://localhost:5173,http://127.0.0.1:5173"
+ALLOWED_ORIGINS = "https://mengmiya1027.github.io,https://natb-website.pages.dev,https://new.natb.top,http://localhost:5173,http://127.0.0.1:5173"
 
 # QQ 邮箱身份（GitHub App）
 GITHUB_APP_ID = "5755011"

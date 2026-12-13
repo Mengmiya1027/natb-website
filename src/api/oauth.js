@@ -9,8 +9,22 @@ import { effectiveProxyBase } from './github'
  * 它同样需要 CORS，所以实现上必须走加速中转；没有中转时由 store 降级到 PAT。
  */
 
+/** 续期失败的原因要能分辨：这会决定「清掉续期令牌」还是「留着下次再试」 */
+export class OAuthError extends Error {
+  constructor(code, message) {
+    super(message)
+    this.name = 'OAuthError'
+    this.code = code
+  }
+}
+
 function oauthBase() {
-  return effectiveProxyBase().replace(/\/+$/, '') + '/oauth'
+  const base = effectiveProxyBase()
+  /* 直连模式下 effectiveProxyBase() 返回空串，拼出来就是相对路径 '/oauth'——
+   * 请求会打到本站域名上（404），续期必然失败。GitHub 的 OAuth 端点没有 CORS，
+   * 直连本来就拿不到响应，这里直接把话说清楚，别再发一次注定失败的请求。 */
+  if (!base) throw new OAuthError('no_proxy', '账号登录与续期必须经过加速中转，当前是直连模式')
+  return base.replace(/\/+$/, '') + '/oauth'
 }
 
 /**
@@ -64,4 +78,32 @@ export async function pollDeviceToken(deviceCode) {
     device_code: deviceCode,
     grant_type: 'urn:ietf:params:oauth:grant-type:device_code',
   })
+}
+
+/**
+ * 第三步（可选）：用续期令牌换一枚新的 access token。
+ *
+ * GitHub 的 OAuth App 如果开了「Expire user authorization tokens」，签出来的
+ * access token 只有 8 小时寿命，同时会给一枚 refresh_token（6 个月不用才失效）。
+ * 不实现这一步的话，8 小时一到就只能让用户重新走一遍设备授权。
+ *
+ * 返回体与换 token 同构，含新的 access_token / expires_in / refresh_token。
+ */
+export async function refreshAccessToken(refreshToken) {
+  if (!OAUTH_CLIENT_ID) throw new OAuthError('config', '未配置 OAuth Client ID')
+  if (!refreshToken) throw new OAuthError('no_refresh_token', '没有续期令牌')
+  let data
+  try {
+    data = await postJson(oauthBase() + '/access_token', {
+      client_id: OAUTH_CLIENT_ID,
+      grant_type: 'refresh_token',
+      refresh_token: refreshToken,
+    })
+  } catch (err) {
+    // 请求根本没到 GitHub：断网、中转不可用、被 CORS 拦下
+    throw new OAuthError('network', err?.message || '续期请求没发出去')
+  }
+  if (data.error) throw new OAuthError(data.error, data.error_description || data.error)
+  if (!data.access_token) throw new OAuthError('empty', '续期没有拿到新令牌')
+  return data
 }

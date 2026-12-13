@@ -100,5 +100,13 @@ export const STORAGE_KEYS = {
   connMode: 'natb:issue:connmode',
   /** 登录来源：'oauth' | 'pat'，个人中心据此区分「OAuth 授权」与「Token」 */
   authMethod: 'natb:issue:authmethod',
+  /** 已被判定失效的凭据指纹：同一枚凭据只提醒一次，不再每次刷新都弹登录框 */
+  authExpired: 'natb:issue:authexpired',
+  /** OAuth 的续期令牌：access token 8 小时过期，靠它静默换新的 */
+  refreshToken: 'natb:issue:refreshtoken',
+  /** access token 的过期时刻（毫秒时间戳）：用来提前续期，不必等 401 */
+  tokenExpiresAt: 'natb:issue:tokenexpires',
+  /** 开发开关：'1' 时关闭自动续期，让过期原样暴露出来便于排查 */
+  renewDisabled: 'natb:issue:norenew',
   theme: 'natb:issue:theme',
 }
