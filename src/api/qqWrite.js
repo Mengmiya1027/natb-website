@@ -18,10 +18,11 @@ function base() {
   return (effectiveProxyBase() || DEFAULT_PROXY_BASE || '').replace(/\/$/, '')
 }
 
-async function request(path, { method = 'POST', body } = {}) {
+async function request(path, { method = 'POST', body, token: tokenOverride } = {}) {
   // QQ 令牌优先；没有就带 GitHub 令牌——编辑 QQ 评论时，GitHub 身份的管理员
   // 也要能落到中转（那边的评论作者是机器人，他手上的 token 改不了）
-  const token = getQqToken() || getToken()
+  // tokenOverride：GitHub 登录、署名选绑定的 QQ 时只用 GitHub 令牌（中转按它找到绑定的 QQ）
+  const token = tokenOverride || getQqToken() || getToken()
   if (!token) throw new QqAuthError(401, '请先登录')
   const root = base()
   if (!root) throw new QqAuthError(0, '没有配置中转地址')
@@ -53,10 +54,10 @@ async function request(path, { method = 'POST', body } = {}) {
 }
 
 export const qqWriteApi = {
-  createIssue: ({ title, body, labels, milestone, assignees }) =>
-    request('/qq/issue', { method: 'POST', body: { title, body, labels, milestone, assignees } }),
-  createComment: (number, body) =>
-    request('/qq/issue/' + number + '/comment', { method: 'POST', body: { body } }),
+  createIssue: ({ title, body, labels, milestone, assignees }, options) =>
+    request('/qq/issue', { method: 'POST', body: { title, body, labels, milestone, assignees }, token: options?.token }),
+  createComment: (number, body, options) =>
+    request('/qq/issue/' + number + '/comment', { method: 'POST', body: { body }, token: options?.token }),
   closeIssue: (number) => request('/qq/issue/' + number, { method: 'PATCH', body: { state: 'closed' } }),
   deleteIssue: (number) => request('/qq/issue/' + number, { method: 'DELETE' }),
   updateComment: (commentId, body) =>

@@ -8,7 +8,7 @@ import { useRoute } from 'vue-router'
 import { toast } from 'vue-sonner'
 
 import { useIssueStore } from '@/stores/issue'
-import { githubApi, githubWriteApi } from '@/api/github'
+import { githubApi, githubWriteApi, getToken } from '@/api/github'
 import { qqWriteApi } from '@/api/qqWrite'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
@@ -19,6 +19,7 @@ import MarkdownEditor from '@/components/issue/MarkdownEditor.vue'
 import LabelPicker from '@/components/issue/LabelPicker.vue'
 import AssigneePicker from '@/components/issue/AssigneePicker.vue'
 import MilestonePicker from '@/components/issue/MilestonePicker.vue'
+import PublishIdentitySwitch from './PublishIdentitySwitch.vue'
 
 import IconSquarePen from '~icons/lucide/square-pen'
 import IconLock from '~icons/lucide/lock'
@@ -46,8 +47,20 @@ const titleInvalid = ref(false)
 
 const canSubmit = computed(() => Boolean(title.value.trim()) && !submitting.value)
 
-/** QQ 身份没有自己的 GitHub 账号，写操作走中转代发 */
-const writeApi = computed(() => (store.writeMode === 'qq' ? qqWriteApi : githubWriteApi))
+/** 发布时署名用哪个身份：'self' = 当前登录账号，'linked' = 绑定的账号 */
+const publishIdentity = ref('self')
+const switchRef = ref(null)
+
+/** 实际用于发布的平台：'gh' 走 GitHub 直发，'qq' 走中转 Bot 代发（带 QQ marker，署名记 QQ） */
+const publishPlatform = computed(() => {
+  if (store.isLoggedIn) {
+    return publishIdentity.value === 'linked' && store.ghLinkedQq ? 'qq' : 'gh'
+  }
+  if (store.isQqLoggedIn) {
+    return publishIdentity.value === 'linked' && store.qqLinkedGh ? 'gh' : 'qq'
+  }
+  return 'gh'
+})
 
 /** 指派是把活派给别人，属于维护者职权：按角色判断，不看用什么方式登录 */
 const canAssign = computed(() => store.canManage)
@@ -129,17 +142,33 @@ async function submit() {
   }
   titleInvalid.value = false
   if (submitting.value) return
+  /* 署名选了绑定的 GitHub 账号，但服务端没有可用令牌：切回当前 QQ 身份并弹说明 */
+  if (publishPlatform.value === 'gh' && store.isQqLoggedIn && (store.boundCredentialMissing || !store.hasGhToken)) {
+    publishIdentity.value = 'self'
+    switchRef.value?.warnMissing?.()
+    return
+  }
 
   submitting.value = true
   resetError()
   try {
-    const issue = await writeApi.value.createIssue({
+    const payload = {
       title: cleanTitle,
       body: body.value,
       labels: labels.value,
       assignees: assignees.value,
       milestone: milestone.value,
-    })
+    }
+    let issue
+    if (publishPlatform.value === 'qq') {
+      /* GitHub 登录、署名选的是绑定的 QQ：只带 GitHub 令牌，由中转认人并记到那个 QQ 名下 */
+      issue = await qqWriteApi.createIssue(
+        payload,
+        store.isLoggedIn ? { token: getToken() } : undefined,
+      )
+    } else {
+      issue = await githubWriteApi.createIssue(payload)
+    }
     toast.success('Issue 已创建')
     title.value = ''
     body.value = ''
@@ -276,14 +305,17 @@ async function submit() {
           </AlertDescription>
         </Alert>
 
-        <div class="flex items-center justify-end gap-2 border-t border-border pt-3">
-          <Button type="button" variant="ghost" size="sm" :disabled="submitting" @click="emit('cancel')">
-            取消
-          </Button>
-          <Button type="button" size="sm" :disabled="!canSubmit" @click="submit">
-            <IconLoader2 v-if="submitting" class="size-4 animate-spin" />
-            <span>{{ submitting ? '提交中…' : '创建 Issue' }}</span>
-          </Button>
+        <div class="flex flex-wrap items-center justify-between gap-2 border-t border-border pt-3">
+          <PublishIdentitySwitch ref="switchRef" v-model="publishIdentity" />
+          <div class="flex items-center gap-2">
+            <Button type="button" variant="ghost" size="sm" :disabled="submitting" @click="emit('cancel')">
+              取消
+            </Button>
+            <Button type="button" size="sm" :disabled="!canSubmit" @click="submit">
+              <IconLoader2 v-if="submitting" class="size-4 animate-spin" />
+              <span>{{ submitting ? '提交中…' : '创建 Issue' }}</span>
+            </Button>
+          </div>
         </div>
       </div>
 

@@ -34,6 +34,7 @@ import {
 
 import BindAccountDialog from './BindAccountDialog.vue'
 import ProfileEditDialog from './ProfileEditDialog.vue'
+import BoundTokenMissingDialog from './BoundTokenMissingDialog.vue'
 
 import IconLogOut from '~icons/lucide/log-out'
 import IconBan from '~icons/lucide/ban'
@@ -45,6 +46,7 @@ import IconGitHub from '~icons/lucide/github'
 import IconMail from '~icons/lucide/mail'
 import IconPencil from '~icons/lucide/pencil'
 import IconUserRound from '~icons/lucide/user-round'
+import IconTriangleAlert from '~icons/lucide/triangle-alert'
 
 const props = defineProps({ open: Boolean })
 const emit = defineEmits(['update:open'])
@@ -53,6 +55,8 @@ const store = useIssueStore()
 
 const editOpen = ref(false)
 const binding = ref(false)
+/* PAT 登录的 GitHub 用户点「绑定 QQ」时弹的说明框（只有 OAuth 授权能绑定 QQ） */
+const patBindOpen = ref(false)
 const bindMode = ref('bind-github')
 const unbinding = ref(false)
 
@@ -172,8 +176,19 @@ const joinedText = computed(() =>
 
 const boundGh = computed(() => store.qqLinkedGh?.login || '')
 const boundQq = computed(() => store.ghLinkedQq || null)
+/* 「缺失令牌」入口只在真正缺令牌时出现：当前是 QQ 身份、已绑定 GitHub，
+ * 且服务端没有可用的绑定令牌（store.boundCredentialMissing，由 syncBoundTokenFromServer 判定） */
+const showMissingCredential = computed(
+  () => !isGh.value && Boolean(boundGh.value) && store.boundCredentialMissing,
+)
+const missingOpen = ref(false)
 
 function openBind() {
+  /* 仅 GitHub OAuth 授权登录的账号允许绑定 QQ；PAT 登录直接说明不支持，请退出换 OAuth */
+  if (isGh.value && store.authMethod === 'pat') {
+    patBindOpen.value = true
+    return
+  }
   bindMode.value = isGh.value ? 'bind-qq' : 'bind-github'
   binding.value = true
 }
@@ -334,9 +349,21 @@ function logout() {
 
           <!-- 绑定状态 -->
           <div class="border-border flex flex-col gap-2 rounded-lg border px-3 py-2.5">
-            <div class="flex items-center gap-1.5">
-              <IconLink class="text-muted-foreground size-4" />
-              <p class="text-[13px] font-bold">账号绑定</p>
+            <div class="flex items-center justify-between gap-1.5">
+              <div class="flex items-center gap-1.5">
+                <IconLink class="text-muted-foreground size-4" />
+                <p class="text-[13px] font-bold">账号绑定</p>
+              </div>
+              <Button
+                v-if="showMissingCredential"
+                variant="link"
+                size="xs"
+                class="text-amber-600 dark:text-amber-500 h-auto gap-1 px-0 text-[11px]"
+                @click="missingOpen = true"
+              >
+                <IconTriangleAlert class="size-3.5" />
+                缺失令牌
+              </Button>
             </div>
   
             <!-- GitHub 身份：看我绑了哪个 QQ -->
@@ -363,7 +390,7 @@ function logout() {
                       </div>
   
                       <AlertDialogDescription class="text-muted-foreground mt-3 text-sm leading-relaxed">
-                        解绑后两个账号会恢复成互不相干的身份，能力与限制都回到绑定之前，QQ 登录不再继承 GitHub 的权限。
+                        解绑后两个账号恢复互不相干：用 QQ 登录不再享有这个 GitHub 账号的权限，各自的昵称、头像与署名都不受影响。
                       </AlertDialogDescription>
   
                       <p
@@ -386,7 +413,7 @@ function logout() {
               </div>
               <div v-else class="flex flex-col gap-2">
                 <p class="text-muted-foreground text-[11px] leading-relaxed">
-                  还没有绑定 QQ 邮箱。绑定后可以用 QQ 登录同一个身份。
+                  还没有绑定 QQ 邮箱。绑定后可以直接用 QQ 登录，并享有这个账号的权限。
                 </p>
                 <Button variant="outline" size="xs" class="w-full gap-1" @click="openBind">
                   <IconMail class="size-3.5" />
@@ -402,7 +429,7 @@ function logout() {
                   <p class="flex items-center gap-1 truncate text-xs">
                     <IconGitHub class="size-3" />@{{ boundGh }}
                   </p>
-                  <p class="text-muted-foreground truncate text-[11px]">发帖与操作记在它名下</p>
+                  <p class="text-muted-foreground truncate text-[11px]">权益互通：共享它的权限</p>
                 </div>
                 <AlertDialog>
                   <AlertDialogTrigger as-child>
@@ -421,7 +448,7 @@ function logout() {
                       </div>
   
                       <AlertDialogDescription class="text-muted-foreground mt-3 text-sm leading-relaxed">
-                        解绑后这个 QQ 身份可以重新直接发帖，署名回到 QQ 昵称，GitHub 账号的角色也不再影响它。
+                        解绑后这个 QQ 身份不再享有 GitHub 账号的权限；自己的昵称、头像与已发布内容都不受影响。
                       </AlertDialogDescription>
   
                       <p
@@ -444,7 +471,7 @@ function logout() {
               </div>
               <div v-else class="flex flex-col gap-2">
                 <p class="text-muted-foreground text-[11px] leading-relaxed">
-                  绑定 GitHub 账号后两边是同一个身份：能力互通，署名与权限按 GitHub 算。
+                  绑定 GitHub 账号后两边权益互通：用 QQ 登录也能管理这个 GitHub 账号名下的 issue 与评论。
                 </p>
                 <Button variant="outline" size="xs" class="w-full gap-1" @click="openBind">
                   <IconGitHub class="size-3.5" />
@@ -509,4 +536,41 @@ function logout() {
 
   <BindAccountDialog v-model:open="binding" :mode="bindMode" />
   <ProfileEditDialog v-model:open="editOpen" />
+  <BoundTokenMissingDialog v-model:open="missingOpen" />
+
+  <!-- PAT 登录不支持绑定 QQ：风格同「确认退出登录？」 -->
+  <AlertDialog v-model:open="patBindOpen">
+    <AlertDialogContent class="w-[min(400px,92vw)] gap-0 overflow-hidden p-0 sm:max-w-none sm:rounded-xl">
+      <div class="flex flex-col items-center px-7 pt-5 pb-4 text-center">
+        <div class="flex items-center gap-3">
+          <div class="bg-muted grid size-9 shrink-0 place-items-center rounded-[10px]">
+            <IconLink class="size-4" />
+          </div>
+          <AlertDialogTitle class="text-xl font-bold">当前登录方式不支持绑定 QQ</AlertDialogTitle>
+        </div>
+
+        <AlertDialogDescription class="text-muted-foreground mt-3 text-sm leading-relaxed">
+          你现在用的是 GitHub Personal Access Token（PAT）登录。绑定 QQ 只支持通过 GitHub OAuth 授权登录的账号。
+        </AlertDialogDescription>
+
+        <p
+          class="border-border text-muted-foreground mt-4 w-full rounded-xl border px-4 py-3 text-left text-[12.5px] leading-relaxed"
+        >
+          请退出登录，再用 GitHub OAuth 重新授权登录一次，然后回到个人中心绑定 QQ 邮箱。
+        </p>
+      </div>
+
+      <div class="border-border bg-muted/70 border-t px-5 py-4">
+        <div class="grid w-full grid-cols-2 gap-2">
+          <AlertDialogCancel class="h-8 rounded-md px-3 text-sm font-medium">取消</AlertDialogCancel>
+          <AlertDialogAction
+            class="h-8 rounded-md px-3 text-sm font-semibold"
+            @click="logout(); patBindOpen = false"
+          >
+            退出登录
+          </AlertDialogAction>
+        </div>
+      </div>
+    </AlertDialogContent>
+  </AlertDialog>
 </template>

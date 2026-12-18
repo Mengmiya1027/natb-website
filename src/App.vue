@@ -8,6 +8,7 @@
 import { computed } from 'vue'
 import { useRoute, RouterView } from 'vue-router'
 import NavBar from '@/components/NavBar.vue'
+import { Toaster } from '@/components/ui/sonner'
 import '@/styles/bgmusic-vars.css'
 
 const route = useRoute()
@@ -20,6 +21,8 @@ const route = useRoute()
  * 10d5282 把 issue 一起并进 hideNav，把这条胶囊从 /issue 上摘掉了，这里改回来。 */
 const isPosterRoute = computed(() => route.path.startsWith('/poster'))
 const hideNav = computed(() => isPosterRoute.value)
+/* Issue 页自带一个 Toaster（位置按它的页头调过）；其余页面也要能弹错误 toast */
+const isIssueRoute = computed(() => route.path.startsWith('/issue'))
 
 const params = new URLSearchParams(window.location.search)
 
@@ -43,6 +46,14 @@ const frame = (() => {
     </div>
 
     <RouterView />
+
+    <Toaster
+      v-if="!isIssueRoute"
+      position="top-center"
+      close-button
+      :offset="{ top: '84px' }"
+      :mobile-offset="{ top: '136px' }"
+    />
   </template>
 </template>
 

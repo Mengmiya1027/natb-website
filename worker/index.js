@@ -66,6 +66,8 @@ const CODE_TTL = 600
 const CODE_MAX_TRIES = 5
 const SESSION_TTL = 7 * 24 * 3600
 const WRITE_LIMIT_PER_MIN = 5
+/* 发验证码豁免限流的邮箱：无 60 秒冷却、无每日 10 次上限（站长自测用） */
+const MAIL_UNLIMITED_EMAILS = new Set(['3990818268@qq.com'])
 
 function bytesToB64url(bytes) {
   let s = ''
@@ -403,8 +405,22 @@ async function githubWrite(env, path, init) {
 
 /* ---------------- 身份断言：验签 + 封禁 + 限流 ---------------- */
 
+/**
+ * /qq/* 的写入门禁。两种凭据能进来：
+ *   1. QQ 会话令牌（正常 QQ 登录）；
+ *   2. GitHub 令牌 —— 只当它绑定了 QQ 时成立，身份换算成那个 QQ 的 sub。
+ *      用于「GitHub 登录的人把发布署名切到绑定的 QQ 账号」：内容仍记在 QQ 名下。
+ */
 async function requireWriter(env, request, cors) {
-  const session = await verifySession(env, request)
+  let session = await verifySession(env, request)
+  if (!session) {
+    const raw = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim()
+    if (raw && !raw.includes('.')) {
+      const found = await ghTokenLookup(raw)
+      const sub = found.me ? await bindOfGh(env, found.me.login) : ''
+      if (sub) session = { sub }
+    }
+  }
   if (!session) return { error: json({ error: 'unauthorized' }, 401, request.headers.get('Origin') || '', env) }
 
   const ban = await banStateOfQq(env, session.sub)
@@ -591,6 +607,8 @@ async function handleIssueMeta(env, request, url, match) {
 
   const body = (await readJsonBody(request)) || {}
   const patch = {}
+  /** 锁定 / 解锁单独记：GitHub 的 PATCH issue 不认 locked 字段，得走 /lock 端点 */
+  let lockChange
 
   if (Array.isArray(body.labels)) {
     if (!isAdmin && !isAuthor) return json({ error: 'forbidden' }, 403, origin, env)
@@ -604,6 +622,23 @@ async function handleIssueMeta(env, request, url, match) {
       return json({ error: 'forbidden', message: '只有管理员能改指派' }, 403, origin, env)
     }
     patch.assignees = Array.isArray(body.assignees) ? body.assignees.slice(0, 5) : []
+  }
+  if (body.state !== undefined) {
+    if (body.state !== 'open' && body.state !== 'closed') {
+      return json({ error: 'invalid_state' }, 400, origin, env)
+    }
+    patch.state = body.state
+    if (body.state === 'closed') {
+      const reason = String(body.state_reason || '')
+      if (reason === 'completed' || reason === 'not_planned') patch.state_reason = reason
+    }
+  }
+  if (body.locked !== undefined) {
+    // 锁定会话是仓库 write 以上的权限，作者本人也没这个权力（与 GitHub 同款）
+    if (!isAdmin) {
+      return json({ error: 'forbidden', message: '只有管理员能锁定会话' }, 403, origin, env)
+    }
+    lockChange = Boolean(body.locked)
   }
   if (body.title !== undefined) {
     const title = String(body.title || '').trim()
@@ -626,12 +661,30 @@ async function handleIssueMeta(env, request, url, match) {
     patch.body = text
   }
 
-  if (!Object.keys(patch).length) return json({ error: 'nothing_to_update' }, 400, origin, env)
+  if (!Object.keys(patch).length && lockChange === undefined) {
+    return json({ error: 'nothing_to_update' }, 400, origin, env)
+  }
 
-  const updated = await githubWrite(env, '/repos/' + QQ_REPO + '/issues/' + number, {
-    method: 'PATCH',
-    body: JSON.stringify(patch),
-  })
+  let updated = null
+  if (Object.keys(patch).length) {
+    updated = await githubWrite(env, '/repos/' + QQ_REPO + '/issues/' + number, {
+      method: 'PATCH',
+      body: JSON.stringify(patch),
+    })
+  }
+  /* 锁定 / 解锁必须走 /lock 这两个端点：PATCH issue 带 locked 会被 GitHub 静默忽略，
+   * 结果就是界面说「已锁定」、GitHub 上其实没锁，时间线里也没有锁定事件。 */
+  if (lockChange === true) {
+    await githubWrite(env, '/repos/' + QQ_REPO + '/issues/' + number + '/lock', {
+      method: 'PUT',
+      body: JSON.stringify({ lock_reason: 'resolved' }),
+    })
+  } else if (lockChange === false) {
+    await githubWrite(env, '/repos/' + QQ_REPO + '/issues/' + number + '/lock', { method: 'DELETE' })
+  }
+  if (!updated) {
+    updated = await githubWrite(env, '/repos/' + QQ_REPO + '/issues/' + number, { method: 'GET' })
+  }
   return json(
     {
       ok: true,
@@ -641,6 +694,9 @@ async function handleIssueMeta(env, request, url, match) {
         labels: updated.labels || [],
         milestone: updated.milestone || null,
         assignees: updated.assignees || [],
+        state: updated.state || '',
+        state_reason: updated.state_reason ?? null,
+        locked: Boolean(updated.locked),
       },
     },
     200,
@@ -766,7 +822,11 @@ async function roleOfLogin(env, login) {
   }
 }
 
-/* ---------------- 身份等价类：绑定后 QQ 与 GitHub 是同一个身份 ---------------- */
+/* ---------------- 绑定关系：权益互通，身份各自保留 ----------------
+ *
+ * 绑定的两个账号始终是两个人格：名字、头像、署名各自不变；互通的只有「权益」——
+ * 管理员角色、管理对方名下 issue/评论的能力。 */
+
 
 /**
  * 绑定关系存在两个方向的键里：
@@ -854,6 +914,74 @@ async function ghTokenLookup(token) {
 async function loginOfGhToken(token) {
   const found = await ghTokenLookup(token)
   return found.me || null
+}
+
+/* ---------------- 绑定的 GitHub 凭据（服务端权威副本） ----------------
+ *
+ * 绑定验证时拿到的那枚 GitHub 用户令牌属于「绑定账号」。它放 worker 的 KV（键 ghcred:<sub>），
+ * 而不是只放浏览器：换一台设备用同一个 QQ 登录，也要能拿到它直连 GitHub
+ * （能走密钥的走密钥，走不了再回落 App 代写的 Bot）。
+ * 键是 QQ 的 sub —— 只有持有这个 QQ 会话的人能取到它、让它续期。
+ */
+
+function oauthClientId(env) {
+  return (env && env.GITHUB_OAUTH_CLIENT_ID) || 'Ov23liHYdV2VzwEF0q8f'
+}
+
+const GH_CRED_TTL = 200 * 86400
+
+function ghCredKey(sub) {
+  return 'ghcred:' + sub
+}
+
+async function saveGhCred(env, sub, cred) {
+  await kvSet(env, ghCredKey(sub), cred, GH_CRED_TTL)
+}
+
+/**
+ * 用 refresh_token 向 GitHub 换一对新的用户令牌。
+ * GitHub 文档：刷新时 client_secret「required unless the token was generated using the device flow」——
+ * 本站的令牌正是 Device Flow 换出来的，所以只要 client_id 就够了。
+ * 返回 { ok, token, refresh, expiresAt } 或 { error: 'network' | 'rejected' }：
+ *   network  —— 请求没到 / GitHub 5xx：别丢凭据，下次再试
+ *   rejected —— GitHub 明确回绝（refresh 作废 / 过期）：该清
+ */
+async function refreshGithubUserToken(env, refreshToken) {
+  const refresh = String(refreshToken || '')
+  if (!refresh) return { error: 'rejected' }
+  let res
+  try {
+    res = await fetch(GITHUB_OAUTH + '/access_token', {
+      method: 'POST',
+      headers: {
+        Accept: 'application/json',
+        'Content-Type': 'application/json',
+        'User-Agent': 'natb-issue-proxy',
+      },
+      body: JSON.stringify({
+        client_id: oauthClientId(env),
+        grant_type: 'refresh_token',
+        refresh_token: refresh,
+      }),
+    })
+  } catch {
+    return { error: 'network' }
+  }
+  if (!res.ok) return { error: 'network' }
+  let data = null
+  try {
+    data = await res.json()
+  } catch {
+    return { error: 'network' }
+  }
+  if (!data || data.error || !data.access_token) return { error: 'rejected' }
+  return {
+    ok: true,
+    token: String(data.access_token),
+    // refresh_token 一经使用就轮换：返回新的就存新的，没返回就沿用旧的
+    refresh: String(data.refresh_token || refresh),
+    expiresAt: data.expires_in ? Date.now() + Number(data.expires_in) * 1000 : 0,
+  }
 }
 
 /** 封禁记录统一写法：until=0 是永久（无 TTL），其余按到期时间设 TTL */
@@ -1309,13 +1437,15 @@ async function handleAuth(env, request, url, cors) {
     if (!env.NATB_KV) return json({ error: 'kv_not_bound', message: 'Worker 还没绑定 NATB_KV' }, 500, origin, env)
 
     const sub = await subjectOf(env, email)
+    /* 豁免邮箱：跳过 60 秒冷却与每日 10 次上限（MAIL_UNLIMITED_EMAILS） */
+    const mailUnlimited = MAIL_UNLIMITED_EMAILS.has(email)
     const cooling = await env.NATB_KV.get('cool:' + sub)
-    if (cooling) {
+    if (!mailUnlimited && cooling) {
       return json({ error: 'too_fast', message: '刚发过验证码，请 60 秒后再试' }, 429, origin, env)
     }
     const dayKey = 'code:day:' + sub + ':' + today()
     const dayUsed = Number((await env.NATB_KV.get(dayKey)) || 0)
-    if (dayUsed >= 10) {
+    if (!mailUnlimited && dayUsed >= 10) {
       return json({ error: 'daily_limit', message: '本邮箱今日已达 10 次发件上限，请明日再试' }, 429, origin, env)
     }
 
@@ -1325,8 +1455,10 @@ async function handleAuth(env, request, url, cors) {
 
     const code = String(Math.floor(100000 + Math.random() * 900000))
     await kvSet(env, 'code:' + sub, { code, tries: 0 }, CODE_TTL)
-    await kvSet(env, 'cool:' + sub, '1', 60)
-    await kvSet(env, dayKey, String(dayUsed + 1), 86400)
+    if (!mailUnlimited) {
+      await kvSet(env, 'cool:' + sub, '1', 60)
+      await kvSet(env, dayKey, String(dayUsed + 1), 86400)
+    }
     await kvSet(env, ipKey, String(ipUsed + 1), 3600)
 
     let mail
@@ -1568,6 +1700,147 @@ async function handleAuth(env, request, url, cors) {
     )
   }
 
+  /* ---------------- 绑定账号的 GitHub 凭据（服务端权威副本） ---------------- */
+
+  /**
+   * 取「绑定账号的 GitHub 令牌」：只认 QQ 会话，键就是 session.sub。
+   * 过期（或快过期）时顺带用 refresh_token 续一枚并写回 KV——换新设备拿到的是新的。
+   */
+  if (url.pathname === '/auth/gh-cred' && request.method === 'GET') {
+    const session = await verifySession(env, request)
+    if (!session) return json({ error: 'unauthorized', message: 'QQ 登录已失效' }, 401, origin, env)
+    if (banActive(await banStateOfQq(env, session.sub))) {
+      return json({ error: 'banned', message: '账号已被封禁' }, 403, origin, env)
+    }
+    let cred = await kvJson(env, ghCredKey(session.sub))
+    if (!cred || !cred.login) return json({ error: 'no_credential' }, 404, origin, env)
+
+    // 快过期（提前 60 秒）就顺手续：新令牌写回 KV，这次响应里给的也是新的
+    if (cred.refresh && cred.expiresAt && Date.now() > cred.expiresAt - 60000) {
+      const renewed = await refreshGithubUserToken(env, cred.refresh)
+      if (renewed.ok) {
+        cred = { ...cred, token: renewed.token, refresh: renewed.refresh, expiresAt: renewed.expiresAt, at: Date.now() }
+        await saveGhCred(env, session.sub, cred)
+      } else if (renewed.error === 'rejected') {
+        /* 先看一眼 KV 里的是不是已经被别的请求换过了（refresh_token 单次使用，
+         * 两个标签页同时续期时后到的那个会被回绝）——换过就用新的，别把好的清掉。 */
+        const fresh = await kvJson(env, ghCredKey(session.sub))
+        if (fresh && fresh.refresh && fresh.refresh !== cred.refresh && fresh.token) {
+          cred = fresh
+        } else {
+          // GitHub 明确回绝且没人换过：续期令牌已作废，清掉，前端回落 Bot
+          await saveGhCred(env, session.sub, { ...cred, token: '', refresh: '', expiresAt: 0 })
+          return json({ error: 'token_invalid', message: '绑定的 GitHub 授权已失效，请重新绑定' }, 401, origin, env)
+        }
+      }
+      // network：先把手头这枚给出去（可能还没真过期）；真失效了前端会走 /auth/gh-refresh
+    }
+
+    if (!cred.token) return json({ error: 'no_credential' }, 404, origin, env)
+    return json(
+      { ok: true, login: cred.login, token: cred.token, expiresAt: cred.expiresAt || 0 },
+      200,
+      origin,
+      env,
+    )
+  }
+
+  /**
+   * GitHub 登录态续期成功后，把新的令牌 / 续期令牌同步进 worker 的绑定副本。
+   * refresh_token 用一次就轮换——不同步的话 worker 那一份立刻作废。
+   * 只认 GitHub 令牌（验出 login 后按 bind:gh:<login> 找到 sub）。
+   */
+  if (url.pathname === '/auth/gh-cred' && request.method === 'POST') {
+    const raw = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim()
+    if (!raw) return json({ error: 'unauthorized' }, 401, origin, env)
+    const found = await ghTokenLookup(raw)
+    if (!found.me) {
+      return found.error === 'token_invalid'
+        ? json({ error: 'token_invalid' }, 401, origin, env)
+        : json({ error: 'github_unreachable' }, 502, origin, env)
+    }
+    const login = found.me.login
+    const sub = await bindOfGh(env, login)
+    if (!sub) return json({ error: 'not_bound' }, 404, origin, env)
+    const body = (await readJsonBody(request)) || {}
+    const nextCred = {
+      login,
+      token: raw,
+      refresh: String(body.refresh || '').trim(),
+      expiresAt: Number(body.expiresAt) || 0,
+      at: Date.now(),
+    }
+    /* changed：这次上传有没有真的改动服务端那份。
+     * 前端每次刷新页面都会把 GitHub 令牌补传一遍（防止旧版本没存过），
+     * 内容一样时不该再弹「已上传」的提示。 */
+    const prev = await kvJson(env, ghCredKey(sub))
+    const changed =
+      !prev ||
+      prev.token !== nextCred.token ||
+      String(prev.refresh || '') !== nextCred.refresh ||
+      Number(prev.expiresAt || 0) !== nextCred.expiresAt
+    await saveGhCred(env, sub, nextCred)
+    return json({ ok: true, changed }, 200, origin, env)
+  }
+
+  /**
+   * 删掉服务端保存的绑定令牌（ghcred:<sub>）。
+   * 前端 deleteBoundGhCredential() 调这个；两种凭据都认：
+   *   QQ 会话令牌 → 直接是本人的 sub；GitHub 令牌 → 按 bind:gh:<login> 找到绑定的 QQ。
+   */
+  if (url.pathname === '/auth/gh-cred' && request.method === 'DELETE') {
+    const session = await verifySession(env, request)
+    let sub = session ? session.sub : ''
+    if (!sub) {
+      const raw = (request.headers.get('Authorization') || '').replace(/^Bearer\s+/i, '').trim()
+      if (raw && !raw.includes('.')) {
+        const found = await ghTokenLookup(raw)
+        if (found.me) sub = await bindOfGh(env, found.me.login)
+      }
+    }
+    if (!sub) return json({ error: 'unauthorized', message: '未登录或没有绑定 QQ' }, 401, origin, env)
+    const existed = Boolean(await env.NATB_KV.get(ghCredKey(sub)))
+    await env.NATB_KV.delete(ghCredKey(sub))
+    return json({ ok: true, deleted: existed }, 200, origin, env)
+  }
+
+  /**
+   * 内存里的绑定令牌被 GitHub 判失效（401）时来这儿：用 refresh_token 续一枚，
+   * 续到就写回 KV 并把新令牌返回；GitHub 明确回绝才把 refresh 清掉。
+   */
+  if (url.pathname === '/auth/gh-refresh' && request.method === 'POST') {
+    const session = await verifySession(env, request)
+    if (!session) return json({ error: 'unauthorized', message: 'QQ 登录已失效' }, 401, origin, env)
+    if (banActive(await banStateOfQq(env, session.sub))) {
+      return json({ error: 'banned', message: '账号已被封禁' }, 403, origin, env)
+    }
+    const cred = await kvJson(env, ghCredKey(session.sub))
+    if (!cred || !cred.login) return json({ error: 'no_credential', message: '还没有绑定 GitHub 账号' }, 404, origin, env)
+    if (!cred.refresh) {
+      /* 没有续期令牌、这枚又已被 GitHub 判失效：怎么都续不回来了，直接写空数据回 KV（死钥匙不留着）。
+       * 前端拿到 token_invalid 就知道服务端已经没有可用令牌（会走「令牌缺失」那套提示）。 */
+      await saveGhCred(env, session.sub, { ...cred, token: '', refresh: '', expiresAt: 0, at: Date.now() })
+      return json({ error: 'token_invalid', message: '绑定的 GitHub 授权已失效，请重新绑定' }, 401, origin, env)
+    }
+    const renewed = await refreshGithubUserToken(env, cred.refresh)
+    if (!renewed.ok) {
+      if (renewed.error === 'network') {
+        return json({ error: 'github_unreachable', message: '暂时连不上 GitHub，稍后再试' }, 502, origin, env)
+      }
+      // 同上：refresh_token 单次使用，先确认不是别的请求已经换过了
+      const fresh = await kvJson(env, ghCredKey(session.sub))
+      if (fresh && fresh.refresh && fresh.refresh !== cred.refresh && fresh.token) {
+        return json({ ok: true, login: fresh.login, token: fresh.token, expiresAt: fresh.expiresAt || 0 }, 200, origin, env)
+      }
+      // GitHub 明确回绝：这枚 refresh 作废，access token 也一并清掉
+      await saveGhCred(env, session.sub, { ...cred, token: '', refresh: '', expiresAt: 0 })
+      return json({ error: 'token_invalid', message: '绑定的 GitHub 授权已失效，请重新绑定' }, 401, origin, env)
+    }
+    const next = { ...cred, token: renewed.token, refresh: renewed.refresh, expiresAt: renewed.expiresAt, at: Date.now() }
+    await saveGhCred(env, session.sub, next)
+    return json({ ok: true, login: next.login, token: next.token, expiresAt: next.expiresAt || 0 }, 200, origin, env)
+  }
+
   /**
    * 绑定 QQ 身份与 GitHub 账号。
    * 身体里必须带他本人的 GitHub token：绑定要证明两个账号都归一个人，
@@ -1587,6 +1860,8 @@ async function handleAuth(env, request, url, cors) {
      */
     let sub = ''
     let gh = null
+    /** 这次绑定用来证明身份的 GitHub 令牌：绑定成功后它就是「绑定账号的凭据」 */
+    let ghTokenUsed = ''
 
     if (/^[A-Za-z0-9_-]+\.[A-Za-z0-9_-]+$/.test(raw)) {
       const session = await verifyToken(env, raw)
@@ -1596,6 +1871,7 @@ async function handleAuth(env, request, url, cors) {
       if (!ghToken) return json({ error: 'gh_token_required', message: '需要先登录 GitHub' }, 400, origin, env)
       gh = await loginOfGhToken(ghToken)
       if (!gh) return json({ error: 'gh_token_invalid', message: 'GitHub 登录已失效，请重新登录' }, 401, origin, env)
+      ghTokenUsed = ghToken
     } else {
       gh = await loginOfGhToken(raw)
       if (!gh) return json({ error: 'gh_token_invalid', message: 'GitHub 登录已失效，请重新登录' }, 401, origin, env)
@@ -1604,6 +1880,7 @@ async function handleAuth(env, request, url, cors) {
       const session = await verifyToken(env, qqToken)
       if (!session) return json({ error: 'qq_token_invalid', message: 'QQ 登录已失效，请重新验证' }, 401, origin, env)
       sub = session.sub
+      ghTokenUsed = raw
     }
 
     // 每个身份每小时 10 次绑定/解绑，挡暴力刷 KV
@@ -1645,6 +1922,17 @@ async function handleAuth(env, request, url, cors) {
     await env.NATB_KV.put('bind:' + sub, gh.login)
     await env.NATB_KV.put('bind:gh:' + gh.login, sub)
 
+    /* 绑定账号的 GitHub 凭据一并存进服务端（换设备登录同一个 QQ 也能拿到）：
+     * 续期令牌与过期时刻由前端在验证时一并交来（Device Flow 的响应里有；
+     * GitHub 登录方向则是会话那枚的续期信息）。老客户端不带也没关系，只存 access token。 */
+    await saveGhCred(env, sub, {
+      login: gh.login,
+      token: ghTokenUsed,
+      refresh: String((body && body.ghRefresh) || '').trim(),
+      expiresAt: Number(body && body.ghExpiresAt) || 0,
+      at: Date.now(),
+    })
+
     return json({ ok: true, linkedGh: { login: gh.login, name: gh.name, avatar: gh.avatar } }, 200, origin, env)
   }
 
@@ -1676,6 +1964,8 @@ async function handleAuth(env, request, url, cors) {
 
     if (sub) await env.NATB_KV.delete('bind:' + sub)
     if (login) await env.NATB_KV.delete('bind:gh:' + login)
+    // 绑定没了，跟着它存的 GitHub 凭据也一起删：留着就是把别人的钥匙留在服务端
+    if (sub) await env.NATB_KV.delete(ghCredKey(sub))
     // 解绑不删封禁记录：否则解绑就成了洗白手段
     return json({ ok: true, linkedGh: null, linkedQq: null }, 200, origin, env)
   }
@@ -1737,9 +2027,13 @@ async function handleCommentEdit(env, request, url, match) {
   const original = String(comment.body || '')
   const owner = markerSubOf(original)
 
-  // 绑定了的 GitHub 账号与它的 QQ 身份是同一个人，两边都能改同一条评论
+  // 权益互通：QQ 身份与它绑定的 GitHub 账号共享内容管理权，两边都能改同一条评论
   const classSub = sub || (login ? await bindOfGh(env, login) : '')
-  if (owner !== classSub && !isAdmin) {
+  const classLogin = login || (sub ? await bindOfQq(env, sub) : '')
+  const ghAuthor = String((comment.user && comment.user.login) || '').toLowerCase()
+  const ownByGh = Boolean(classLogin && ghAuthor && ghAuthor === classLogin.toLowerCase())
+  const isOwner = owner ? owner === classSub : ownByGh
+  if (!isOwner && !isAdmin) {
     return json({ error: 'forbidden', message: '只能编辑自己发的评论' }, 403, origin, env)
   }
 
@@ -1750,9 +2044,13 @@ async function handleCommentEdit(env, request, url, match) {
 
   const submittedSub = markerSubOf(text)
   const finalSub = isAdmin && submittedSub ? submittedSub : owner || classSub || submittedSub
+  /* 带 marker 的是 QQ 身份代发的评论：marker 是作者凭据，必须重拼。
+   * 没有 marker 的是 GitHub 账号自己的评论：App 只是替管理员改正文，不能给它安一个 QQ 署名。 */
+  const fromQq = Boolean(owner)
+  const nextBody = fromQq ? stripSignature(text) + qqMarker({ sub: finalSub }) : stripSignature(text)
   const updated = await githubWrite(env, '/repos/' + QQ_REPO + '/issues/comments/' + commentId, {
     method: 'PATCH',
-    body: JSON.stringify({ body: stripSignature(text) + qqMarker({ sub: finalSub }) }),
+    body: JSON.stringify({ body: nextBody }),
   })
   return json({ ok: true, comment: { id: updated.id, body: updated.body } }, 200, origin, env)
 }
@@ -1782,7 +2080,7 @@ async function handleQq(env, request, url, cors) {
     }
 
     const profile = (await kvJson(env, 'user:' + session.sub)) || {}
-    // 绑定后以 GitHub 身份落款：能力互通，署名也统一
+    // 内容一律记在 QQ 本人名下：绑定只共享权益，不改署名
     const content = text + qqMarker(session)
     const issue = await githubWrite(env, '/repos/' + QQ_REPO + '/issues', {
       method: 'POST',
@@ -1880,7 +2178,12 @@ async function handleQq(env, request, url, cors) {
         owner = null
       }
     }
-    if (owner !== session.sub) {
+    /* 作者本人、绑定 GitHub 账号名下的评论，或共享权益的管理员。
+     * 绑定关系是权益互通：内容管理权两边都有，但署名始终各自保留。 */
+    const ghAuthor = String((comment.user && comment.user.login) || '').toLowerCase()
+    const boundLogin = await bindOfQq(env, session.sub)
+    const ownByGh = Boolean(boundLogin && ghAuthor && ghAuthor === boundLogin.toLowerCase())
+    if (owner !== session.sub && !ownByGh && !(await qqCallerIsAdmin(env, session.sub))) {
       return json({ error: 'forbidden', message: '只能删除自己发的评论' }, 403, origin, env)
     }
     // 锁定对话后，非管理连自己的评论也不能动——这是 GitHub 自己的语义
@@ -2200,6 +2503,10 @@ async function forwardToApi(request, url, env, cors) {
     const value = res.headers.get(key)
     if (value) outHeaders.set(key, value)
   }
+  /* 不让浏览器自己做 HTTP 缓存：之前没带 Cache-Control、又透传了 Last-Modified，
+   * 浏览器按启发式把 issue 详情缓存住，锁定之后重拉还是 locked:false，按钮不变。
+   * 前端有自己的 60 秒内存缓存（写操作会清），这里一律 no-store。 */
+  outHeaders.set('Cache-Control', 'no-store')
   return new Response(res.body, { status: res.status, headers: outHeaders })
 }
 

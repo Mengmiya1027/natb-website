@@ -8,8 +8,10 @@ import { toast } from 'vue-sonner'
 
 import { useIssueStore } from '@/stores/issue'
 import { githubApi, githubWriteApi } from '@/api/github'
+import { updateIssueMeta, deleteIssue } from '@/api/issueMeta'
 import { ISSUE_REPO_FULL } from '@/config/github'
 import { Button } from '@/components/ui/button'
+import BoundTokenMissingDialog from './BoundTokenMissingDialog.vue'
 import {
   DropdownMenu,
   DropdownMenuContent,
@@ -54,6 +56,8 @@ const emit = defineEmits(['changed', 'blocked', 'refresh'])
 const store = useIssueStore()
 
 const busy = ref('')
+/* 侧栏的「了解更多」按钮：弹出缺失令牌说明框 */
+const missingOpen = ref(false)
 const subscribed = ref(false)
 const subscriptionKnown = ref(false)
 
@@ -61,8 +65,16 @@ const number = computed(() => Number(props.issue?.number || 0))
 const isClosed = computed(() => props.issue?.state === 'closed')
 const isLocked = computed(() => Boolean(props.issue?.locked))
 const isPinned = computed(() => Boolean(props.issue?.pinned))
-const isLoggedIn = computed(() => Boolean(store.isLoggedIn))
 const canManage = computed(() => Boolean(store.canManage))
+/* 能不能直连 GitHub（走密钥）：GitHub 登录用自己那枚，QQ 登录用绑定时留下的那枚。
+ * 没有令牌时这些管理操作走中转的 Bot（store.writePreferKey 会自动选路）。 */
+const canUseKey = computed(() => store.hasGhToken)
+/* 有没有 GitHub 身份：GitHub 登录，或绑定了 GitHub 的 QQ。
+ * 没绑定 GitHub 的 QQ 账号本来就没有订阅能力，不该摆一个永远点不动的订阅按钮
+ * 和「缺少令牌」提示框。 */
+const hasGhIdentity = computed(
+  () => store.isLoggedIn || (store.isQqLoggedIn && Boolean(store.qqLinkedGh)),
+)
 /* 关闭 / 重开 / 锁定只给「管理员」或「这条 issue 的作者」——
  * 普通路人看别人的单，这几个按钮不该出现 */
 const canOperate = computed(() => {
@@ -73,10 +85,19 @@ const canOperate = computed(() => {
 })
 
 const subscriptionTitle = computed(() => {
-  if (!isLoggedIn.value) return '登录后可订阅'
+  if (!canUseKey.value)
+    return '服务端未存有绑定的 GitHub 令牌（订阅需要它）：在任意设备上登录绑定的 GitHub 一次，或重新绑定一次即可解决'
   if (!subscriptionKnown.value) return '订阅状态未知，点击将订阅'
   return subscribed.value ? '取消订阅' : '订阅这个仓库的更新'
 })
+/* 置顶走 GraphQL，同样必须有 GitHub 令牌；没有时按钮仍显示，只是禁用并说明原因 */
+const pinTitle = computed(() =>
+  canUseKey.value
+    ? isPinned.value
+      ? '取消置顶'
+      : '置顶这个 issue'
+    : '服务端未存有绑定的 GitHub 令牌（置顶需要它）：在任意设备上登录绑定的 GitHub 一次，或重新绑定一次即可解决',
+)
 
 const issueUrl = computed(
   () => props.issue?.html_url || `https://github.com/${ISSUE_REPO_FULL}/issues/${number.value}`,
@@ -89,7 +110,7 @@ function requireWritable() {
     emit('blocked')
     return false
   }
-  toast.error('请先登录 GitHub 后再执行这个操作')
+  toast.error('请先登录后再执行这个操作')
   return false
 }
 
@@ -122,30 +143,48 @@ async function run(key, action, successMessage, patch) {
 function closeIssue(reason) {
   run(
     'close',
-    () => githubWriteApi.closeIssue(number.value, reason),
+    () =>
+      store.writePreferKey(
+        () => githubWriteApi.closeIssue(number.value, reason),
+        () => updateIssueMeta(number.value, { state: 'closed', state_reason: reason }),
+      ),
     reason === 'completed' ? 'Issue 已关闭' : 'Issue 已关闭（未计划）',
     { state: 'closed', state_reason: reason },
   )
 }
 
 function reopenIssue() {
-  run('reopen', () => githubWriteApi.reopenIssue(number.value), 'Issue 已重开', {
-    state: 'open',
-    state_reason: null,
-  })
+  run(
+    'reopen',
+    () =>
+      store.writePreferKey(
+        () => githubWriteApi.reopenIssue(number.value),
+        () => updateIssueMeta(number.value, { state: 'open' }),
+      ),
+    'Issue 已重开',
+    { state: 'open', state_reason: null },
+  )
 }
 
 function toggleLock() {
   const locked = isLocked.value
   run(
     'lock',
-    () => (locked ? githubWriteApi.unlockIssue(number.value) : githubWriteApi.lockIssue(number.value)),
+    () =>
+      store.writePreferKey(
+        () =>
+          locked
+            ? githubWriteApi.unlockIssue(number.value)
+            : githubWriteApi.lockIssue(number.value),
+        () => updateIssueMeta(number.value, { locked: !locked }),
+      ),
     locked ? '会话已解锁' : '会话已锁定',
     { locked: !locked },
   )
 }
 
 function togglePin() {
+  if (!canUseKey.value) return
   const pinned = isPinned.value
   run(
     'pin',
@@ -156,11 +195,19 @@ function togglePin() {
 }
 
 function removeIssue() {
-  run('delete', () => githubWriteApi.deleteIssue(number.value), 'Issue 已删除')
+  run(
+    'delete',
+    () =>
+      store.writePreferKey(
+        () => githubWriteApi.deleteIssue(number.value),
+        () => deleteIssue(number.value),
+      ),
+    'Issue 已删除',
+  )
 }
 
 async function loadSubscription() {
-  if (!isLoggedIn.value) {
+  if (!canUseKey.value) {
     subscriptionKnown.value = false
     return
   }
@@ -181,6 +228,7 @@ async function loadSubscription() {
 
 function toggleSubscription() {
   if (!requireWritable()) return
+  if (!canUseKey.value) return
   const next = !subscribed.value
   run(
     'subscribe',
@@ -258,7 +306,7 @@ async function copyMarkdown() {
 }
 
 watch(
-  () => [number.value, isLoggedIn.value],
+  () => [number.value, canUseKey.value],
   () => loadSubscription(),
   { immediate: true },
 )
@@ -335,14 +383,15 @@ watch(
       <span>{{ isLocked ? '解锁会话' : '锁定会话' }}</span>
     </Button>
 
-    <!-- 订阅是 GitHub 账号的行为，QQ 身份没有对应的令牌，不显示 -->
+    <!-- 订阅要 GitHub 令牌：GitHub 登录用自己的，QQ 登录用绑定时留下的那枚。
+         绑了 GitHub 才有这能力；没绑定就不显示。有绑定但没令牌时显示但禁用并说明原因。 -->
     <Button
-      v-if="store.isLoggedIn"
+      v-if="hasGhIdentity"
       type="button"
       variant="outline"
       size="sm"
       class="w-full justify-start gap-2"
-      :disabled="Boolean(busy)"
+      :disabled="Boolean(busy) || !canUseKey"
       :title="subscriptionTitle"
       @click="toggleSubscription"
     >
@@ -352,13 +401,16 @@ watch(
       <span>{{ subscribed ? '取消订阅' : '订阅' }}</span>
     </Button>
 
+    <!-- 置顶要 GraphQL：能走密钥（GitHub 登录或绑定了令牌的 QQ 登录）才可用；
+         没有令牌时仍然显示、只是禁用并说明原因 -->
     <Button
       v-if="canManage"
       type="button"
       variant="outline"
       size="sm"
       class="w-full justify-start gap-2"
-      :disabled="Boolean(busy)"
+      :disabled="Boolean(busy) || !canUseKey"
+      :title="pinTitle"
       @click="togglePin"
     >
       <IconLoader2 v-if="busy === 'pin'" class="size-4 animate-spin" />
@@ -366,6 +418,21 @@ watch(
       <IconPin v-else class="size-4 text-muted-foreground" />
       <span>{{ isPinned ? '取消置顶' : '置顶' }}</span>
     </Button>
+
+    <div
+      v-if="hasGhIdentity && !canUseKey"
+      class="text-muted-foreground rounded-lg border border-dashed border-border px-2.5 pt-2 pb-[5px] text-[11px] leading-relaxed"
+    >
+      <!-- 「了解更多」浮动靠右：文案最后一排放得下就同行右对齐，放不下才折到下一排 -->
+      <p class="flow-root">
+        订阅与置顶需要 GitHub 令牌：服务端未存有绑定的 GitHub 的令牌。在任意设备上登录绑定的 GitHub 一次，或重新绑定 GitHub 一次，即可解决。<Button
+          variant="link"
+          size="xs"
+          class="float-right h-auto px-0 text-[11px] leading-relaxed"
+          @click="missingOpen = true"
+        >了解更多</Button>
+      </p>
+    </div>
 
     <Button
       type="button"
@@ -446,6 +513,8 @@ watch(
         </div>
       </AlertDialogContent>
     </AlertDialog>
+
+    <BoundTokenMissingDialog v-model:open="missingOpen" />
   </div>
 </template>
 

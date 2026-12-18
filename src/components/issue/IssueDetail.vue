@@ -10,7 +10,7 @@ import { toast } from 'vue-sonner'
 
 import { githubApi, githubWriteApi } from '@/api/github'
 import { qqWriteApi } from '@/api/qqWrite'
-import { updateIssueMeta } from '@/api/issueMeta'
+import { updateIssueMeta, deleteIssue } from '@/api/issueMeta'
 import QqBanDialog from './QqBanDialog.vue'
 import DisabledPicker from './DisabledPicker.vue'
 import { useIssueStore } from '@/stores/issue'
@@ -173,9 +173,9 @@ const cleanBody = computed(() => stripQqMarker(issue.value?.body))
 const qqOwnIssue = computed(
   () => Boolean(qqMarker.value?.sub && store.qqUser?.sub && qqMarker.value.sub === store.qqUser.sub),
 )
-/** GitHub 身份认定自己是作者 */
+/** GitHub 侧认定自己是作者：GitHub 登录看自己；QQ 登录看绑定的 GitHub 账号（权益互通） */
 const ghOwnIssue = computed(() => {
-  const me = store.user?.login
+  const me = store.isLoggedIn ? store.user?.login : store.qqLinkedGh?.login
   const owner = issue.value?.user?.login
   return Boolean(me && owner && String(me).toLowerCase() === String(owner).toLowerCase())
 })
@@ -226,8 +226,8 @@ function askCloseOwnIssue() {
 }
 
 function askDeleteOwnIssue() {
-  // 删除 issue 需要仓库管理员本人身份：QQ 身份和普通作者都做不到
-  if (!store.canManage || store.writeMode !== 'github') {
+  // 删除 issue 只给管理：GitHub 身份走自己的 token，QQ 身份走中转（绑定的 GitHub 有管理权即可）
+  if (!store.canManage) {
     toast.error('只有仓库管理员能删除 issue')
     return
   }
@@ -243,9 +243,12 @@ async function deleteOwnIssue() {
   if (qqDeleting.value) return
   qqDeleting.value = true
   try {
-    // GitHub 的删除 issue 只认仓库管理员本人的账号：App 就算给了 administration
-    // 权限，installation token 调这个端点仍然 404。所以这里直接用自己的 token。
-    await githubWriteApi.deleteIssue(issue.value.number)
+    // 能走密钥的走密钥（GitHub 登录 / QQ 登录 + 绑定时留下的令牌）：自己的令牌走 GraphQL 直删；
+    // 没有令牌才回落中转由 App 代删（权限在服务端判）。
+    await store.writePreferKey(
+      () => githubWriteApi.deleteIssue(issue.value.number),
+      () => deleteIssue(issue.value.number),
+    )
     toast.success('Issue 已删除')
     // 先让宿主把列表重新拉一遍，再退回去：只 emit('back') 的话列表还是那份旧数据
     emit('changed')
@@ -257,23 +260,24 @@ async function deleteOwnIssue() {
   }
 }
 
-/** 锁定会话要仓库 write 权限；QQ 身份没有 GitHub 令牌，这里不支持 */
+/** 锁定会话要仓库 write 权限；QQ 管理员通过中转的 meta 接口操作 */
 async function toggleOwnLock() {
   if (!store.canWrite) {
     if (store.qqBanned || store.ghBanned) banOpen.value = true
     else toast.error('请先登录后再操作')
     return
   }
-  if (store.writeMode !== 'github') {
-    toast.error('QQ 身份不支持锁定会话')
-    return
-  }
   if (ownLocking.value) return
   ownLocking.value = true
   const wasLocked = Boolean(issue.value?.locked)
   try {
-    if (wasLocked) await githubWriteApi.unlockIssue(issue.value.number)
-    else await githubWriteApi.lockIssue(issue.value.number)
+    await store.writePreferKey(
+      () =>
+        wasLocked
+          ? githubWriteApi.unlockIssue(issue.value.number)
+          : githubWriteApi.lockIssue(issue.value.number),
+      () => updateIssueMeta(issue.value.number, { locked: !wasLocked }),
+    )
     // 先按结果落本地，回读拿到旧值时界面也不会退回原样
     if (issue.value) issue.value = { ...issue.value, locked: !wasLocked }
     toast.success(wasLocked ? '已解锁会话' : '已锁定会话')
@@ -292,8 +296,15 @@ async function closeOwnIssue() {
   if (!canQqClose.value || qqClosing.value) return
   qqClosing.value = true
   try {
-    if (store.writeMode === 'qq') await qqWriteApi.closeIssue(issue.value.number)
-    else await githubWriteApi.closeIssue(issue.value.number, 'completed')
+    // 能走密钥的走密钥；没有令牌（或令牌对这个单没有权限）时走中转：
+    // QQ 代发的单走 /qq，GitHub 账号自己的单走 meta（权益互通）。
+    await store.writePreferKey(
+      () => githubWriteApi.closeIssue(issue.value.number, 'completed'),
+      () =>
+        qqMarker.value?.sub
+          ? qqWriteApi.closeIssue(issue.value.number)
+          : updateIssueMeta(issue.value.number, { state: 'closed', state_reason: 'completed' }),
+    )
     if (issue.value) issue.value = { ...issue.value, state: 'closed' }
     toast.success('已关闭这个 issue')
     await load()
@@ -378,8 +389,14 @@ async function load() {
     const [issueData, commentData, timelineData, pinned] = await Promise.all([
       githubApi.getIssue(props.number, { noCache: true }),
       // 评论与时间线失败不该拖垮整页，退化成空即可
-      githubApi.listComments(props.number, { per_page: 100 }).catch(() => []),
-      githubApi.listTimeline(props.number, { per_page: 100 }).catch(() => []),
+      githubApi.listComments(props.number, { per_page: 100 }).catch((err) => {
+        toast.error('评论加载失败：' + (err?.message || '未知错误'), { id: 'natb-load-comments-error' })
+        return []
+      }),
+      githubApi.listTimeline(props.number, { per_page: 100 }).catch((err) => {
+        toast.error('时间线加载失败：' + (err?.message || '未知错误'), { id: 'natb-load-timeline-error' })
+        return []
+      }),
       // REST 不带 pinned 字段，单独用 GraphQL 补；未登录拿不到就算了
       githubApi.getIssuePinned(props.number).catch(() => null),
     ])
@@ -407,7 +424,10 @@ async function reloadThread() {
   try {
     const [commentData, timelineData] = await Promise.all([
       githubApi.listComments(props.number, { per_page: 100 }),
-      githubApi.listTimeline(props.number, { per_page: 100 }).catch(() => events.value),
+      githubApi.listTimeline(props.number, { per_page: 100 }).catch((err) => {
+        toast.error('时间线加载失败：' + (err?.message || '未知错误'), { id: 'natb-load-timeline-error' })
+        return events.value
+      }),
     ])
     comments.value = Array.isArray(commentData) ? commentData : []
     events.value = Array.isArray(timelineData) ? timelineData : []
@@ -422,8 +442,9 @@ async function refreshTimeline() {
   try {
     const data = await githubApi.listTimeline(props.number, { per_page: 100 })
     events.value = Array.isArray(data) ? data : []
-  } catch {
-    /* 时间线拉不到不影响刚才那次操作本身 */
+  } catch (err) {
+    /* 时间线拉不到不影响刚才那次操作本身，但错误要让人看见 */
+    toast.error('时间线加载失败：' + (err?.message || '未知错误'), { id: 'natb-load-timeline-error' })
   }
 }
 
@@ -434,14 +455,15 @@ async function refreshTimeline() {
 const isIssueAuthor = computed(() => {
   const marker = qqMarker.value
   if (marker?.sub && store.qqUser?.sub) return marker.sub === store.qqUser.sub
-  const me = store.user?.login
+  // GitHub 侧作者：QQ 登录时按绑定的 GitHub 账号算（权益互通）
+  const me = store.isLoggedIn ? store.user?.login : store.qqLinkedGh?.login
   const owner = issue.value?.user?.login
   return Boolean(me && owner && String(me).toLowerCase() === String(owner).toLowerCase())
 })
 const canEditTags = computed(() => store.canManage || isIssueAuthor.value)
 
-/* 改标题与正文：GitHub 允许作者本人和管理编辑，走自己的 token 直连；
- * QQ 身份暂不支持（中转那条 PATCH 只处理标签/里程碑/指派）。 */
+/* 改标题与正文：GitHub 允许作者本人和管理编辑。GitHub 身份走自己的 token 直连；
+ * QQ 身份走中转的 meta 接口（服务端按绑定账号的角色/作者关系判权限）。 */
 /* 编辑入口只要「管理或作者」就显示；被封/未登录时点下去由 startEditIssue 拦下弹窗，
  * 与评论上的编辑、删除按钮保持同一套行为。 */
 const editing = ref(false)
@@ -480,11 +502,10 @@ async function saveEditIssue() {
     const payloadBody = sigSub.value
       ? stripQqMarker(editBody.value) + buildQqSignature(sigSub.value)
       : editBody.value
-    if (store.writeMode === 'qq') {
-      await updateIssueMeta(props.number, { title, body: payloadBody })
-    } else {
-      await githubWriteApi.updateIssue(props.number, { title, body: payloadBody })
-    }
+    await store.writePreferKey(
+      () => githubWriteApi.updateIssue(props.number, { title, body: payloadBody }),
+      () => updateIssueMeta(props.number, { title, body: payloadBody }),
+    )
     editing.value = false
     toast.success('已保存')
     // 重新拉一次：QQ 那条的 marker 是服务端补回去的，本地这份正文里没有它
@@ -581,9 +602,17 @@ async function onEditComment(id, body) {
     // 只能用中转的 App 凭据改写。GitHub 评论才走他本人的 token。
     const target = comments.value.find((c) => c.id === id)
     const fromQq = Boolean(parseQqMarker(target?.body))
-    const updated = fromQq
-      ? await qqWriteApi.updateComment(id, body)
-      : await githubWriteApi.updateComment(id, body)
+    let updated
+    if (fromQq) {
+      // QQ 身份代发的评论作者是 GitHub App 机器人：只能由中转改写（并保留署名 marker）
+      updated = await qqWriteApi.updateComment(id, body)
+    } else {
+      // GitHub 账号自己的评论：能走密钥的走密钥（管理员用绑定令牌也能改），否则回落中转
+      updated = await store.writePreferKey(
+        () => githubWriteApi.updateComment(id, body),
+        () => qqWriteApi.updateComment(id, body),
+      )
+    }
     comments.value = comments.value.map((comment) =>
       comment.id === id ? { ...comment, ...(updated || {}), body } : comment,
     )
@@ -607,9 +636,19 @@ async function onDeleteComment(id) {
     return
   }
   try {
-    // QQ 身份走中转代删，管理员与 GitHub 用户直接走 GitHub
-    if (store.writeMode === 'qq' && !store.canManage) await qqWriteApi.deleteComment(id)
-    else await githubWriteApi.deleteComment(id)
+    // QQ 身份：能走密钥的走密钥（绑定令牌删得动就直删），走不了再回落中转（管理员删别人的评论也在这里鉴权）；
+    // QQ 代发的评论作者是机器人，绑定令牌删不动，直接走中转。
+    if (store.writeMode === 'qq') {
+      const target = comments.value.find((c) => c.id === id)
+      if (parseQqMarker(target?.body)) {
+        await qqWriteApi.deleteComment(id)
+      } else {
+        await store.writePreferKey(
+          () => githubWriteApi.deleteComment(id),
+          () => qqWriteApi.deleteComment(id),
+        )
+      }
+    } else await githubWriteApi.deleteComment(id)
     comments.value = comments.value.filter((comment) => comment.id !== id)
     toast.success('评论已删除')
     emit('changed')
@@ -651,8 +690,9 @@ async function onSidebarChanged(patch) {
     if (fresh) issue.value = fresh
     if (Array.isArray(timelineData)) events.value = timelineData
     syncSidebar()
-  } catch {
-    // 回读失败就保留乐观值，不要把已经显对的界面又打回原样
+  } catch (err) {
+    // 回读失败就保留乐观值，不要把已经显对的界面又打回原样；但要把错误摆到屏幕上
+    toast.error('刷新 issue 状态失败：' + (err?.message || '未知错误'), { id: 'natb-refresh-issue-error' })
   }
 }
 </script>
@@ -868,10 +908,8 @@ async function onSidebarChanged(patch) {
             标签
             <IconLoader v-if="savingField === 'labels'" class="natb-side__spin size-3" />
           </h2>
-          <template v-if="store.canWrite">
-            <LabelPicker v-if="canEditTags" v-model="labels" />
-            <DisabledPicker v-else />
-          </template>
+          <!-- 能编辑（管理 / 本单作者）才给下拉框；其余（未登录、无权限、被封）和未登录一样只读展示 -->
+          <LabelPicker v-if="store.canWrite && canEditTags" v-model="labels" />
           <div v-else class="natb-side__labels">
             <Badge v-for="label in labelObjects" :key="label.name" variant="outline" class="gap-1.5">
               <span
@@ -913,10 +951,7 @@ async function onSidebarChanged(patch) {
             里程碑
             <IconLoader v-if="savingField === 'milestone'" class="natb-side__spin size-3" />
           </h2>
-          <template v-if="store.canWrite">
-            <MilestonePicker v-if="canEditTags" v-model="milestone" />
-            <DisabledPicker v-else />
-          </template>
+          <MilestonePicker v-if="store.canWrite && canEditTags" v-model="milestone" />
           <div v-else class="natb-side__milestone">
             <template v-if="milestoneInfo">
               <span class="natb-side__milestone-title">{{ milestoneInfo.title }}</span>

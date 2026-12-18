@@ -599,17 +599,15 @@ function logout() {
   if (!resetToNode(false)) toast.success('已退出登录')
 }
 
+/* 展示身份永远是「现在登录的这个账号」。
+ * 绑定了 GitHub 也不换名字、不换头像——绑定只让两边权益互通，不是变成对方。 */
 const displayName = computed(() => {
   if (store.isLoggedIn) return store.user?.name || store.user?.login || ''
-  // 绑定之后对外就是那位 GitHub 账号，QQ 昵称退回内部备注
-  if (store.qqLinkedGh?.login) return '@' + store.qqLinkedGh.login
   return store.qqUser?.nick || 'QQ 用户'
 })
 const avatarUrl = computed(() => {
   if (store.isLoggedIn) return store.user?.avatar_url || ''
-  // 绑定过就对外的身份是那位 GitHub 账号，头像也跟它走
-  if (store.qqLinkedGh?.login) return 'https://github.com/' + store.qqLinkedGh.login + '.png?size=64'
-  // 纯 QQ 身份：档案里选了 QQ 头像才给图，选字母头像就留空交给 AvatarFallback
+  // QQ 身份：档案里选了 QQ 头像才给图，选字母头像就留空交给 AvatarFallback
   const sub = store.qqUser?.sub || ''
   if (store.qqUser?.avatar === 'qq' && sub) return store.avatarFor(sub)
   return ''

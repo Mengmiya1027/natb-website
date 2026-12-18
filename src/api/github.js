@@ -305,6 +305,78 @@ export async function initRefreshToken() {
   return refreshTokenCache
 }
 
+/* ---------------- 绑定账号的 GitHub 令牌（内存镜像） ----------------
+ *
+ * 权威副本在 worker 的 KV 里（键 ghcred:<sub>，接口 /auth/gh-cred）。
+ * 为什么不放本地：换一台设备用同一个 QQ 登录，本机什么都没有；令牌必须跟着
+ * 「QQ ↔ GitHub 绑定」走。这里只是内存里的一份镜像——页面加载后由
+ * src/api/boundGh.js 从 worker 取进来（快过期时 worker 顺手续期并写回 KV）；
+ * 取不到就回落中转的 Bot。
+ */
+let boundTokenCache = ''
+let boundLoginCache = ''
+let boundExpiresAtCache = 0
+
+/* 绑定令牌能不能拿来直连，由 store 判定（当前 QQ 会话绑的正是这枚令牌的主人）。
+ * github.js 不认识登录态，这里只留一个钩子；默认不启用——宁可回落 Bot，也不跨账号用。 */
+let boundTokenAllowed = () => false
+
+export function setBoundTokenAllowed(fn) {
+  boundTokenAllowed = typeof fn === 'function' ? fn : () => false
+}
+
+export function getBoundGhToken() {
+  return boundTokenCache
+}
+
+/** 这枚绑定令牌的主人（GitHub login）；空串表示还没取到 */
+export function getBoundGhLogin() {
+  return boundLoginCache
+}
+
+export function getBoundGhExpiresAt() {
+  return boundExpiresAtCache
+}
+
+/* 绑定令牌有变动（取到 / 清除）：通知 store，它要据此决定「能不能走密钥」 */
+const boundTokenListeners = new Set()
+
+export function onBoundTokenChanged(fn) {
+  boundTokenListeners.add(fn)
+  return () => boundTokenListeners.delete(fn)
+}
+
+function notifyBoundToken() {
+  for (const fn of boundTokenListeners) {
+    try {
+      fn()
+    } catch {
+      /* 订阅方自己出错不影响存储 */
+    }
+  }
+}
+
+/** 记下从 worker 取回来的绑定令牌（只放内存，不落盘） */
+export function setBoundGhCredential({ token, login, expiresAt } = {}) {
+  const plain = token ? String(token) : ''
+  if (!plain) {
+    clearBoundGhToken()
+    return
+  }
+  boundTokenCache = plain
+  if (login !== undefined) boundLoginCache = login ? String(login) : ''
+  if (expiresAt !== undefined) boundExpiresAtCache = Number(expiresAt) > 0 ? Number(expiresAt) : 0
+  notifyBoundToken()
+}
+
+/** 清掉内存里的绑定令牌（解绑、失效、退出 QQ 会话时） */
+export function clearBoundGhToken() {
+  boundTokenCache = ''
+  boundLoginCache = ''
+  boundExpiresAtCache = 0
+  notifyBoundToken()
+}
+
 export function getTokenExpiresAt() {
   const v = Number(readStore(STORAGE_KEYS.tokenExpiresAt) || 0)
   return Number.isFinite(v) && v > 0 ? v : 0
@@ -360,6 +432,18 @@ async function tryRenewToken() {
       setToken(data.access_token)
       if (data.refresh_token) setRefreshToken(data.refresh_token)
       setTokenExpiresAt(data.expires_in ? Date.now() + Number(data.expires_in) * 1000 : 0)
+      /* worker 里也存着一份「绑定账号的 GitHub 凭据」（从 GitHub 登录态发起绑定时复制的）。
+       * refresh_token 用一次就轮换：这里续完顺手把新的三件套推给 worker 覆盖那一份，
+       * 否则它立刻作废，以后用 QQ 登录就再也续不上了。不 await：失败不影响这次登录续期。 */
+      import('./boundGh')
+        .then((m) =>
+          m.syncBoundGhCredentialToServer({
+            token: data.access_token,
+            refresh: getRefreshToken(),
+            expiresAt: getTokenExpiresAt(),
+          }),
+        )
+        .catch(() => {})
       clearExpiredNotice()
       return { status: 'ok', token: data.access_token }
     } catch (err) {
@@ -374,6 +458,35 @@ async function tryRenewToken() {
     }
   })()
   return renewInFlight
+}
+
+/*
+ * 绑定令牌的静默续期：令牌与 refresh_token 都在 worker（ghcred:<sub>），这里只发一声——
+ * worker 续好、写回 KV，再把新的 access token 给回来。结果与 tryRenewToken 同形：
+ *   ok       —— 拿到新令牌（内存那份已换成新的）
+ *   network  —— 中转/网络故障：别丢凭据，下次再试
+ *   rejected —— GitHub 明确回绝，或没有可续的令牌：前端清掉内存令牌、回落 Bot
+ * 并发同样合并成一个 Promise。
+ */
+let boundRenewInFlight = null
+
+async function tryRenewBoundToken() {
+  if (isRenewDisabled()) return { status: 'disabled' }
+  if (boundRenewInFlight) return boundRenewInFlight
+  boundRenewInFlight = (async () => {
+    try {
+      const { renewBoundGhCredential } = await import('./boundGh')
+      const data = await renewBoundGhCredential()
+      return { status: 'ok', token: data.token }
+    } catch (err) {
+      // 400 没有续期令牌 / 401 GitHub 明确回绝 / 403 被封 / 404 没有凭据：都不必再试
+      if ([400, 401, 403, 404].includes(err?.status)) return { status: 'rejected' }
+      return { status: 'network' }
+    } finally {
+      boundRenewInFlight = null
+    }
+  })()
+  return boundRenewInFlight
 }
 
 /** 登录来源：'oauth'（Device Flow 换来的）或 'pat'（用户自己粘贴的 Token） */
@@ -405,10 +518,16 @@ export function setAuthMethod(method) {
   writeStore(STORAGE_KEYS.authMethod, method === 'oauth' || method === 'pat' ? method : null)
 }
 
-/** 实际发请求时用的凭据：登录用户优先，其次开发环境的只读兜底 */
+/**
+ * 实际发请求时用的凭据：GitHub 登录取自己的 → 绑定时留下的那枚（QQ 登录态靠它走密钥）→ 开发环境只读兜底。
+ */
 export function getEffectiveToken() {
   const own = getToken()
   if (own) return own
+  /* 能走密钥的走密钥：QQ 登录态 + 绑定过 GitHub，就用绑定时留下的那枚令牌直连。
+   * 它失效时 gh() 只清它自己（不退出 QQ 会话），后续请求自然回落到中转的 Bot。 */
+  const bound = boundTokenAllowed() ? getBoundGhToken() : ''
+  if (bound) return bound
   /* 兜底凭据一旦被判失效就永久跳过。它编译在包里、清不掉，不跳过的话
    * 每次刷新都会拿它再问一遍 GitHub、再吃一个 401、再弹一次登录框。
    * 跳过之后请求退回匿名，中转自己的只读 token 会接手，功能不受影响。 */
@@ -719,6 +838,8 @@ export async function gh(path, { method = 'GET', body, auth = true, headers = {}
   let token = getEffectiveToken()
   /** 这次请求出发时带没带自己的凭据。401 的解释方式要靠它区分，见下方 */
   const hadToken = Boolean(auth && token)
+  /* 这枚令牌是不是「绑定账号」那一枚（而不是当前 GitHub 登录的）：两者失效后的处置不同 */
+  const usingBound = Boolean(auth && token) && !getToken() && token === getBoundGhToken()
   const url = /^https?:\/\//.test(path) ? path : apiBase() + path
 
   const useCache = method === 'GET' && body === undefined && !noCache
@@ -745,6 +866,9 @@ export async function gh(path, { method = 'GET', body, auth = true, headers = {}
         headers: h,
         body: body === undefined ? undefined : JSON.stringify(body),
         signal: controller.signal,
+        /* 不走浏览器 HTTP 缓存：缓存只有上面这份 memory cache（写操作会清）。
+         * 否则锁定/解锁后重拉 issue 仍会拿到旧的 locked，按钮停在原来的字。 */
+        cache: 'no-store',
       })
     } catch (err) {
       throw new GitHubError(0, 'NETWORK', err)
@@ -762,8 +886,9 @@ export async function gh(path, { method = 'GET', body, auth = true, headers = {}
   if (res.status === 401 && auth && token) {
     /* 先试续期：GitHub 的 OAuth access token 只有 8 小时寿命，
      * 到期后拿 refresh_token 能静默换一枚新的，用户不必重新授权。
-     * 续期成功就原样重试，后面的"失效"逻辑完全不介入。 */
-    const renewed = await tryRenewToken()
+     * 续期成功就原样重试，后面的"失效"逻辑完全不介入。
+     * 用的是绑定令牌就续它自己那一套（绑定时的 refresh_token）。 */
+    const renewed = usingBound ? await tryRenewBoundToken() : await tryRenewToken()
     if (renewed.status === 'ok' && renewed.token && renewed.token !== token) {
       token = renewed.token
       res = await attempt()
@@ -775,14 +900,24 @@ export async function gh(path, { method = 'GET', body, auth = true, headers = {}
   }
 
   if (res.status === 401 && auth && token) {
-    // 续期也没救回来 / 根本没有续期令牌：这才算真失效
-    // 带上这枚实际被判失效的凭据：调用方要按它记"已提醒过"，不能事后去问——那时它已被清掉
-    notifyCredentialExpired('gh', token)
-    if (method === 'GET') {
-      // 读：公开仓库本来就允许匿名读，清掉凭据再试一次，别把整页卡成「登录已失效」
-      clearToken()
-      token = ''
-      res = await attempt()
+    if (usingBound) {
+      /* 绑定令牌失效：只清掉这把钥匙并通知 store（它据此改走 Bot）。
+       * QQ 会话照常、绝不弹 GitHub 登录框。读操作退回匿名再试一次。 */
+      clearBoundGhToken()
+      if (method === 'GET') {
+        token = ''
+        res = await attempt()
+      }
+    } else {
+      // 续期也没救回来 / 根本没有续期令牌：这才算真失效
+      // 带上这枚实际被判失效的凭据：调用方要按它记"已提醒过"，不能事后去问——那时它已被清掉
+      notifyCredentialExpired('gh', token)
+      if (method === 'GET') {
+        // 读：公开仓库本来就允许匿名读，清掉凭据再试一次，别把整页卡成「登录已失效」
+        clearToken()
+        token = ''
+        res = await attempt()
+      }
     }
   }
 
@@ -805,6 +940,11 @@ export async function gh(path, { method = 'GET', body, auth = true, headers = {}
      *   2. 这次请求压根没带凭据（匿名访客），或带了但已经清掉重试过 —— 那 401 只可能来自
      *      中转替匿名访客代签的那枚 token（worker 的 GITHUB_READ_TOKEN）。
      *      跟用户的登录状态无关，让他「重新登录」是纯误导，该说的是节点故障。 */
+    /* 绑定令牌被判失效（非 GET 时上面没有重试）：这条消息只说这把钥匙的事，
+     * 不能说成「登录失效已退出」——QQ 会话明明还在。调用方会据此回落 Bot。 */
+    if (usingBound && res.status === 401 && token) {
+      throw new GitHubError(res.status, '绑定的 GitHub 授权已失效，请重新授权绑定后再试', payload)
+    }
     const anonymous = !hadToken || !token
     if (res.status === 401 && anonymous) {
       throw new GitHubError(
@@ -849,7 +989,7 @@ export async function countIssues(state = 'open') {
   const token = getEffectiveToken()
   if (token) headers.Authorization = `Bearer ${token}`
 
-  const res = await fetch(url, { headers })
+  const res = await fetch(url, { headers, cache: 'no-store' })
   const payload = await parseBody(res)
   if (!res.ok) {
     // 与 gh 同一条判断：没带凭据还收到 401，是中转那枚代签 token 的问题
@@ -959,6 +1099,9 @@ export const githubApi = {
   getPermission: (login) => gh(repo(`/collaborators/${encodeURIComponent(login)}/permission`)),
 
   getMe: () => gh('/user'),
+
+  /** 任意公开用户的资料：QQ 登录态展示绑定账号的头像与名字用 */
+  getUser: (login) => gh('/users/' + encodeURIComponent(login)),
 
   /** 当前用户是否已订阅该 issue */
   /**

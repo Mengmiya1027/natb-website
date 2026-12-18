@@ -8,6 +8,8 @@ import Icons from 'unplugin-icons/vite'
 import Components from 'unplugin-vue-components/vite'
 import IconsResolver from 'unplugin-icons/resolver'
 
+import { cloudflare } from "@cloudflare/vite-plugin";
+
 // 已安装的 Iconify 图标集：@iconify-json/{solar,lucide,ph}
 const ICON_COLLECTIONS = ['solar', 'lucide', 'simple-icons']
 
@@ -40,6 +42,7 @@ export default defineConfig({
     // 按需编译图标，未使用的会被摇树
     // 需要源码时按 ~icons/xxx/yyy?raw 导入，Features 页就靠它认品牌色
     Icons({ compiler: 'vue3' }),
+    cloudflare()
   ],
   resolve: {
     alias: {

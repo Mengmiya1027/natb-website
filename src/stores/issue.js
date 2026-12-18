@@ -29,8 +29,17 @@ import {
   setRefreshToken,
   clearRefreshToken,
   setTokenExpiresAt,
+  getRefreshToken,
+  getTokenExpiresAt,
   flushCredentialWrites,
+  getBoundGhToken,
+  getBoundGhLogin,
+  clearBoundGhToken,
+  setBoundGhCredential,
+  setBoundTokenAllowed,
+  onBoundTokenChanged,
 } from '@/api/github'
+import { fetchBoundGhCredential, syncBoundGhCredentialToServer } from '@/api/boundGh'
 import { DEFAULT_PROXY_BASE } from '@/config/github'
 import { startDeviceFlow, pollDeviceToken, isDeviceFlowAvailable } from '@/api/oauth'
 import { fetchGhIdentity } from '@/api/link'
@@ -107,10 +116,107 @@ function setupIssue() {
 
   const isQqLoggedIn = computed(() => Boolean(qqToken.value))
 
+  /** 绑定时留下的 GitHub 令牌在不在：QQ 登录态下「能走密钥」的依据，随存取同步 */
+  const boundGhTokenReady = ref(Boolean(getBoundGhToken()))
+  /** 这枚绑定令牌的主人（GitHub login） */
+  const boundGhLogin = ref(getBoundGhLogin())
+  onBoundTokenChanged(() => {
+    boundGhTokenReady.value = Boolean(getBoundGhToken())
+    boundGhLogin.value = getBoundGhLogin()
+  })
+  /**
+   * 当前 QQ 已绑定 GitHub，但服务端没有可用的绑定令牌（没存过 / 已失效且续不回来）。
+   * 进页面时据此弹一次说明框：这正是「部分操作只能由 Bot 代发、不显示 GitHub 署名」的状态。
+   */
+  const boundCredentialMissing = ref(false)
+  /** 绑定账号的公开资料（头像、名字）：QQ 登录态下弹窗展示用 */
+  const ghLinkProfile = ref(null)
+
   /* ---------------- 两种身份的绑定关系 ---------------- */
 
   /** 当前 QQ 会话绑定的 GitHub 账号：{ login } 或 null */
   const qqLinkedGh = ref(null)
+
+  /* 绑定令牌只属于它绑定的那个 GitHub 账号：当前 QQ 会话绑的正是这个 login，才允许拿来直连。
+   * 换了 QQ 登录同一台浏览器（或已解绑）时，A 的令牌绝不能替 B 干活。 */
+  const boundMatchesLink = computed(() => {
+    const bound = boundGhLogin.value.toLowerCase()
+    const linked = qqLinkedGh.value?.login?.toLowerCase() || ''
+    return Boolean(bound && linked && bound === linked)
+  })
+  setBoundTokenAllowed(
+    () => isQqLoggedIn.value && !isLoggedIn.value && boundMatchesLink.value,
+  )
+
+  /*
+   * 内存里这份绑定令牌是 worker 那份权威副本的镜像：每次 QQ 绑定关系拿到
+   * （登录响应 applyLink / /auth/me 的 refreshQq）就对齐一次。
+   * 有绑定 → 从 worker 取（快过期时 worker 顺手续期并写回 KV）；没有绑定 / 已解绑 → 清掉内存。
+   */
+  let boundSyncSeq = 0
+
+  /** 拉一次绑定账号的公开资料（头像 / 名字），失败就只显示 login */
+  async function loadGhLinkProfile(login) {
+    const who = String(login || '')
+    if (!who) {
+      ghLinkProfile.value = null
+      return
+    }
+    const cached = ghLinkProfile.value
+    if (cached?.login?.toLowerCase() === who.toLowerCase() && cached?.avatar_url) return
+    try {
+      const data = await githubApi.getUser(who)
+      if (data && data.login) {
+        ghLinkProfile.value = {
+          login: data.login,
+          name: data.name || '',
+          avatar_url: data.avatar_url || '',
+        }
+      }
+    } catch {
+      /* 只是展示用的资料，拿不到不影响主流程（弹窗退回显示 login） */
+    }
+  }
+
+  async function syncBoundTokenFromServer() {
+    const seq = ++boundSyncSeq
+    const linked = qqLinkedGh.value?.login || ''
+    if (!isQqLoggedIn.value || !linked) {
+      clearBoundGhToken()
+      boundCredentialMissing.value = false
+      return
+    }
+    loadGhLinkProfile(linked)
+    let cred = null
+    try {
+      cred = await fetchBoundGhCredential(linked)
+    } catch (err) {
+      if (seq !== boundSyncSeq) return
+      /* no_credential / token_invalid：服务端没有可用的绑定令牌 → 清内存、标记缺失（弹窗说明）。
+       * 401（QQ 会话失效）/ 403（被封）/ 404 等：只清内存；网络 / 中转故障：保留现状，下次再取。 */
+      const gone = err?.code === 'no_credential' || err?.code === 'token_invalid'
+      if (gone) {
+        clearBoundGhToken()
+        boundCredentialMissing.value = true
+      } else if ([401, 403, 404].includes(err?.status)) {
+        clearBoundGhToken()
+      } else {
+        toast.error('同步绑定的 GitHub 令牌失败：' + (err?.message || '未知错误'), {
+          id: 'natb-bound-sync-error',
+        })
+      }
+      return
+    }
+    // 取的这段时间里会话 / 绑定变了：这次结果作废，以最新那次为准
+    if (seq !== boundSyncSeq) return
+    if (cred) {
+      setBoundGhCredential(cred)
+      boundCredentialMissing.value = false
+    } else {
+      clearBoundGhToken()
+      boundCredentialMissing.value = true
+    }
+  }
   /** 当前 GitHub 账号绑定的 QQ 身份：{ sub, nick, masked } 或 null */
   const ghLinkedQq = ref(null)
   /** GitHub 侧的封禁状态（服务端算好的合并结果，前端只负责显示） */
@@ -122,8 +228,9 @@ function setupIssue() {
 
   /**
    * 写操作走哪条通道。
-   * 绑定不会关掉任何一条：两边是同一个身份，用哪把钥匙进门，能力都是全集。
-   * 走 QQ 通道时由中转用 App 凭据代写，署名落在那位绑定的 GitHub 账号上。
+   * 绑定不改变登录身份：两边各自保留名字、头像与署名，只是权益互通
+   * （共享管理员角色与内容管理权）。走 QQ 通道时由中转用 App 凭据代写，
+   * 署名记在 QQ 自己名下。
    */
   const writeMode = computed(() => {
     if (isLoggedIn.value) {
@@ -140,14 +247,35 @@ function setupIssue() {
   })
 
   /**
-   * 对外展示成哪个身份。绑定之后一律以 GitHub 为准——
-   * 头像、名字、issue 落款都用它，QQ 昵称退成内部备注。
+   * 手里有没有一枚能直连 GitHub 的令牌：GitHub 登录用自己的，QQ 登录用绑定时留下的那枚。
+   * 能走密钥的走密钥——置顶、订阅、管理类写操作按它决定能不能走 GitHub 直连。
    */
-  const displayAsGithub = computed(() => {
-    if (isLoggedIn.value) return user.value?.login || ''
-    return qqLinkedGh.value?.login || ''
-  })
+  const hasGhToken = computed(
+    () => isLoggedIn.value || (isQqLoggedIn.value && boundGhTokenReady.value && boundMatchesLink.value),
+  )
 
+  /**
+   * 管理类写操作的选路：能走密钥的走密钥，走不了的再回落中转的 Bot。
+   *
+   *   GitHub 登录态              → direct（手里就是自己的令牌）
+   *   QQ 登录态 + 有绑定令牌     → direct；被 GitHub 拒绝（401/403/404）时这一次改走 bot
+   *   QQ 登录态 + 没有绑定令牌   → bot
+   *
+   * direct / bot 是工厂，只有被选中的那条才执行：两条通道的入参/返回不一定同形。
+   * 发帖与评论不走这里——它们必须记在 QQ 名下，只能由中转代发。
+   */
+  async function writePreferKey(direct, bot) {
+    if (isLoggedIn.value || !isQqLoggedIn.value) return direct()
+    if (!hasGhToken.value) return bot()
+    try {
+      return await direct()
+    } catch (err) {
+      /* 绑定令牌没权限（比如内容记在机器人名下、只有中转能用 App 凭据改）或已失效：
+       * 这一次直接改走 Bot，不让用户为一次分流失效白点一遍。 */
+      if ([401, 403, 404].includes(err?.status)) return bot()
+      throw err
+    }
+  }
   function setQqSession(user, token) {
     if (token) {
       setQqToken(token)
@@ -167,6 +295,11 @@ function setupIssue() {
     qqBanUntil.value = 0
     qqBanReason.value = ''
     qqLinkedGh.value = null
+    // 内存里的绑定令牌属于这个 QQ 会话：会话没了就一起清（worker 那份不动，下次登录再取）
+    boundSyncSeq++
+    clearBoundGhToken()
+    boundCredentialMissing.value = false
+    ghLinkProfile.value = null
   }
 
   /* QQ 会话被 401 清掉时，内存里的登录态跟着复位（与 GitHub 侧同一处理） */
@@ -177,6 +310,10 @@ function setupIssue() {
     qqBanUntil.value = 0
     qqBanReason.value = ''
     qqLinkedGh.value = null
+    boundSyncSeq++
+    clearBoundGhToken()
+    boundCredentialMissing.value = false
+    ghLinkProfile.value = null
   })
 
   /** 登录响应里直接带着封禁状态，省一次 /auth/me 往返 */
@@ -194,6 +331,7 @@ function setupIssue() {
   /** 登录响应里也带着绑定关系，同样省一次往返 */
   function applyLink(linkedGh) {
     qqLinkedGh.value = linkedGh || null
+    syncBoundTokenFromServer()
   }
 
   /** 校验本地 QQ 令牌是否还有效，顺带同步封禁状态 */
@@ -209,6 +347,7 @@ function setupIssue() {
     qqBanReason.value = data.reason || ''
     qqRole.value = data.role || ''
     qqLinkedGh.value = data.linkedGh || null
+    syncBoundTokenFromServer()
     if (data.user) qqUser.value = data.user
   }
 
@@ -227,16 +366,41 @@ function setupIssue() {
     ghBanned.value = Boolean(data.banned)
     ghBanUntil.value = data.until || 0
     ghBanReason.value = data.reason || ''
+    /* 已经绑过 QQ 的 GitHub 登录态：把手里这枚令牌补给 worker 一份（一页一次）。
+     * 覆盖两类情况：绑定发生在旧版 worker（当时没存凭据）、或者从 GitHub 侧绑定后
+     * worker 里那份过期了——只要用 GitHub 登录一次，就能把钥匙补回服务端，
+     * 之后换设备用 QQ 登录也拿得到。 */
+    if (ghLinkedQq.value && !ghCredPushed) {
+      ghCredPushed = true
+      syncBoundGhCredentialToServer({
+        token: getToken(),
+        refresh: getRefreshToken(),
+        expiresAt: getTokenExpiresAt(),
+      })
+        .then((res) => {
+          /* 用户要求：自动上传要让人知道——但只有这次上传真的改动了服务端那份才提示。
+           * 每次刷新 GitHub 登录的页面都会补传一遍（防止旧版本没存过），内容一样不该再弹。 */
+          if (res && res.changed) {
+            toast.success('已把当前 GitHub 令牌上传到服务器，绑定的 QQ 账户登录时可以共享它的权限了')
+          }
+        })
+        .catch(() => {})
+    }
   }
 
   /** 能发 issue / 评论就算「可写」。规则集中在 writeMode 一处，这里不重复判断 */
   const canWrite = computed(() => writeMode.value !== 'none')
+
+  /** GitHub 登录态下把令牌补给 worker 的绑定副本：一页只做一次 */
+  let ghCredPushed = false
 
   async function bootstrap() {
     /* 凭据落盘时是加密的：先解一次，token.value 才是可用的明文。
      * 老版本存的是明文，initToken 会当场把它升级成密文。 */
     await initToken()
     token.value = getToken()
+    // initToken 里顺带解了绑定令牌；同步一下「能不能走密钥」
+    boundGhTokenReady.value = Boolean(getBoundGhToken())
     if (!token.value) {
       authState.value = 'idle'
       return
@@ -694,8 +858,12 @@ function setupIssue() {
     ghBanUntil,
     ghBanReason,
     ghJoinedAt,
-    displayAsGithub,
     writeMode,
+    boundGhTokenReady,
+    hasGhToken,
+    writePreferKey,
+    boundCredentialMissing,
+    ghLinkProfile,
     setQqSession,
     applyBanState,
     applyLink,

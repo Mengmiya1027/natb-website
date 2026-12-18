@@ -94,10 +94,10 @@ watch(
 const createdAt = computed(() => props.comment?.created_at || '')
 const updatedAt = computed(() => props.comment?.updated_at || createdAt.value)
 
-/** 作者本人（GitHub 身份） */
+/** 作者本人：GitHub 登录看自己；QQ 登录看绑定的 GitHub 账号（权益互通，署名不变） */
 const isAuthor = computed(() => {
-  const me = store.user?.login
-  if (!store.isLoggedIn || !me) return false
+  const me = store.isLoggedIn ? store.user?.login : store.qqLinkedGh?.login
+  if (!me || !props.comment) return false
   return String(me).toLowerCase() === String(login.value).toLowerCase()
 })
 
@@ -301,7 +301,7 @@ function requestReply() {
       <div v-if="!editing" class="natb-comment__actions">
         <!-- 原生 title 要等一秒才冒出来，样式也没法统一，统一换成 Tooltip -->
         <TooltipProvider :delay-duration="300">
-          <Tooltip v-if="store.isLoggedIn">
+          <Tooltip v-if="store.isLoggedIn || store.isQqLoggedIn">
             <TooltipTrigger as-child>
               <button
                 type="button"

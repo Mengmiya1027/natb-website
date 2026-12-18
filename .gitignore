@@ -44,3 +44,11 @@ __screenshots__/
 
 # 开发期临时快照（性能改造前后留的备份文件，不入版本库）
 /backup/
+
+.dev.vars*
+!.dev.vars.example
+.env*
+!.env.example
+
+# worker 目录的 wrangler 本地缓存（部署 / 预览时生成）
+worker/.wrangler/

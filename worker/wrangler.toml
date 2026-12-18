@@ -8,6 +8,9 @@ compatibility_date = "2025-01-01"
 # 两个 localhost 是本地开发（缺 127.0.0.1 时本地整页取不到数据）。
 [vars]
 ALLOWED_ORIGINS = "https://mengmiya1027.github.io,https://natb-website.pages.dev,https://new.natb.top,http://localhost:5173,http://127.0.0.1:5173"
+# OAuth App 的 Client ID（与前端 src/config/github.js 的 OAUTH_CLIENT_ID 是同一个）。
+# 只用来在服务端续期绑定账号的 GitHub 令牌；Device Flow 的 refresh 不需要 client_secret。
+GITHUB_OAUTH_CLIENT_ID = "Ov23liHYdV2VzwEF0q8f"
 
 # QQ 邮箱身份（GitHub App）
 GITHUB_APP_ID = "5755011"

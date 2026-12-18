@@ -6,7 +6,14 @@
  * 不算数：公用电脑上前一个人登录的 GitHub 还留在浏览器里，拿它绑定等于冒名。
  */
 import { DEFAULT_PROXY_BASE } from '@/config/github'
-import { effectiveProxyBase, getToken, isCredentialInvalid, notifyCredentialExpired, errorText } from '@/api/github'
+import {
+  effectiveProxyBase,
+  getToken,
+  isCredentialInvalid,
+  notifyCredentialExpired,
+  errorText,
+  clearBoundGhToken,
+} from '@/api/github'
 import { getQqToken } from '@/api/qqAuth'
 
 export class LinkError extends Error {
@@ -69,14 +76,22 @@ export function fetchGhIdentity() {
  *   当前是 QQ 身份    → 传 ghToken（刚走完 GitHub 授权拿到的）
  *   当前是 GitHub 身份 → 传 qqToken（刚收验证码拿到的）
  */
-export function bindAccounts({ ghToken, qqToken } = {}) {
-  if (ghToken) return call('/auth/bind', { method: 'POST', body: { ghToken }, token: getQqToken() })
-  if (qqToken) return call('/auth/bind', { method: 'POST', body: { qqToken }, token: getToken() })
+export function bindAccounts({ ghToken, qqToken, ghRefresh = '', ghExpiresAt = 0 } = {}) {
+  /* ghRefresh / ghExpiresAt：绑定成功后让 worker 一并存下「绑定账号的 GitHub 凭据」，
+   * 换设备登录同一个 QQ 也能拿到它直连 GitHub；刷新令牌靠它到期续期。 */
+  if (ghToken)
+    return call('/auth/bind', { method: 'POST', body: { ghToken, ghRefresh, ghExpiresAt }, token: getQqToken() })
+  if (qqToken)
+    return call('/auth/bind', { method: 'POST', body: { qqToken, ghRefresh, ghExpiresAt }, token: getToken() })
   return Promise.reject(new LinkError(0, '缺少需要验证的一侧凭据'))
 }
 
 export function unbindAccounts(who) {
   const token = who === 'qq' ? getQqToken() : getToken()
   if (!token) return Promise.reject(new LinkError(401, '请先登录'))
-  return call('/auth/unbind', { method: 'POST', body: {}, token })
+  /* 绑定没了，绑定时留下的那枚 GitHub 令牌也就没有意义了：解绑成功即清掉 */
+  return call('/auth/unbind', { method: 'POST', body: {}, token }).then((data) => {
+    clearBoundGhToken()
+    return data
+  })
 }

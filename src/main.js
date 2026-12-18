@@ -1,4 +1,5 @@
 import { createApp } from 'vue'
+import { toast } from 'vue-sonner'
 
 import './styles/fonts.css'
 import App from './App.vue'
@@ -9,6 +10,37 @@ const app = createApp(App)
 app.use(router)
 
 app.mount('#app')
+
+/* 报错要让人看得见，不能只躺在控制台里：
+ *   - Vue 组件里的同步错误 → app.config.errorHandler
+ *   - 没被 catch 的 Promise → unhandledrejection
+ *   - 脚本错误 → error
+ * 统一 toast 到屏幕上；固定 id，连续报错只替换同一条，不刷屏。 */
+function reportToScreen(prefix, err) {
+  const msg =
+    (err && (err.message || (typeof err === 'string' ? err : ''))) ||
+    '未知错误'
+  console.error('[natb]', prefix, err)
+  try {
+    toast.error(prefix + msg, { id: 'natb-unhandled-error' })
+  } catch {
+    /* toast 自己出错就只剩 console */
+  }
+}
+
+app.config.errorHandler = (err, _instance, info) => {
+  reportToScreen('页面出错：', err)
+  console.error('[natb] 出错位置：', info)
+}
+
+window.addEventListener('unhandledrejection', (event) => {
+  reportToScreen('操作出错：', event.reason)
+})
+
+window.addEventListener('error', (event) => {
+  if (!event.error && !event.message) return
+  reportToScreen('页面出错：', event.error || event.message)
+})
 
 /* ---------------- 开发调试入口（只在 npm run dev 下挂载） ----------------
  *
@@ -33,6 +65,7 @@ if (import.meta.env.DEV) {
     clear: pending,
     renew: { now: pending },
     probe: pending,
+    deleteBoundCred: pending,
   }
 
   import('./api/github.js').then((gh) => {
@@ -54,6 +87,7 @@ if (import.meta.env.DEV) {
         const t = gh.getToken()
         const raw = localStorage.getItem('natb:issue:token') || ''
         const exp = gh.getTokenExpiresAt()
+        const bound = gh.getBoundGhToken()
         const out = {
           token前缀: t ? t.slice(0, 12) + '…' : '(空，未登录)',
           磁盘形态: !raw ? '(无)' : raw.startsWith('v1:') ? '密文 v1:' : '明文',
@@ -63,6 +97,8 @@ if (import.meta.env.DEV) {
           现在: new Date().toLocaleString(),
           已过期: exp ? Date.now() > exp : '未知',
           自动续期已关闭: gh.isRenewDisabled(),
+          // 绑定令牌的权威副本在 worker（ghcred:<sub>），内存里这份是 QQ 登录后取回来的镜像
+          绑定令牌: bound ? bound.slice(0, 12) + '… @' + (gh.getBoundGhLogin() || '?') : '(内存里没有)',
         }
         console.table(out)
         return out
@@ -70,6 +106,18 @@ if (import.meta.env.DEV) {
       clear() {
         gh.clearToken()
         console.warn('[natb] 本站凭据已清空')
+      },
+      /** 删掉服务端存的绑定令牌（ghcred:<sub>），给测试「缺失令牌」用 */
+      async deleteBoundCred() {
+        const mod = await import('./api/boundGh.js')
+        try {
+          const res = await mod.deleteBoundGhCredential()
+          console.info('[natb] 服务端绑定令牌已删除：', res)
+          return res
+        } catch (err) {
+          console.error('[natb] 删除绑定令牌失败：', err.message)
+          throw err
+        }
       },
       /** 开发期现场：每次请求被拒时服务端原话，重启后仍留着 */
       probe() {
@@ -108,7 +156,28 @@ if (import.meta.env.DEV) {
         '__natb.renewOn()    // 恢复自动续期',
         '__natb.renew.now()  // 手动试一次续期',
         '__natb.clear()      // 清空本站凭据',
+        '__natb.deleteBoundCred()  // 删掉服务端存的绑定令牌（测试「缺失令牌」用）',
       ].join('\n'),
     )
   })
+}
+
+/* 非开发构建（线上）也保留「删掉我自己的绑定令牌」这一个控制台入口：
+ * 它只动当前登录用户自己的 ghcred:<sub>，与正常退出/解绑同权限，不泄露任何东西。
+ * 其余调试命令（renewOff/state/clear…）仍然只在 npm run dev 下有。 */
+if (!import.meta.env.DEV) {
+  window.__natb = {
+    ready: true,
+    async deleteBoundCred() {
+      const mod = await import('./api/boundGh.js')
+      try {
+        const res = await mod.deleteBoundGhCredential()
+        console.info('[natb] 服务端绑定令牌已删除：', res)
+        return res
+      } catch (err) {
+        console.error('[natb] 删除绑定令牌失败：', err.message)
+        throw err
+      }
+    },
+  }
 }

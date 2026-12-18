@@ -7,11 +7,12 @@ import { computed, ref } from 'vue'
 import { toast } from 'vue-sonner'
 
 import { useIssueStore } from '@/stores/issue'
-import { githubWriteApi } from '@/api/github'
+import { githubWriteApi, getToken } from '@/api/github'
 import { qqWriteApi } from '@/api/qqWrite'
 import { Button } from '@/components/ui/button'
 import { Alert, AlertDescription } from '@/components/ui/alert'
 import MarkdownEditor from '@/components/issue/MarkdownEditor.vue'
+import PublishIdentitySwitch from './PublishIdentitySwitch.vue'
 
 import IconMessageSquare from '~icons/lucide/message-square'
 import IconX from '~icons/lucide/x'
@@ -36,8 +37,23 @@ const errorText = ref('')
 
 const canSubmit = computed(() => Boolean(body.value.trim()) && !submitting.value)
 
-/** QQ 身份由中转代发，与 GitHub 身份共用同一套入参 */
-const writeApi = computed(() => (store.writeMode === 'qq' ? qqWriteApi : githubWriteApi))
+/** 发布时署名用哪个身份：'self' = 当前登录账号，'linked' = 绑定的账号 */
+const publishIdentity = ref('self')
+const switchRef = ref(null)
+
+/**
+ * 实际用于发布的平台：'gh' 走 GitHub 直发，'qq' 走中转 Bot 代发（带 QQ marker，署名记 QQ）。
+ * 绑定没选或绑定没了就退回当前登录身份。
+ */
+const publishPlatform = computed(() => {
+  if (store.isLoggedIn) {
+    return publishIdentity.value === 'linked' && store.ghLinkedQq ? 'qq' : 'gh'
+  }
+  if (store.isQqLoggedIn) {
+    return publishIdentity.value === 'linked' && store.qqLinkedGh ? 'gh' : 'qq'
+  }
+  return 'gh'
+})
 
 async function submit() {
   if (!store.canWrite) {
@@ -58,11 +74,26 @@ async function submit() {
     toast.error('评论内容不能为空')
     return
   }
+  /* 署名选了绑定的 GitHub 账号，但服务端没有可用令牌：切回当前 QQ 身份并弹说明 */
+  if (publishPlatform.value === 'gh' && store.isQqLoggedIn && (store.boundCredentialMissing || !store.hasGhToken)) {
+    publishIdentity.value = 'self'
+    switchRef.value?.warnMissing?.()
+    return
+  }
 
   submitting.value = true
   errorText.value = ''
   try {
-    await writeApi.value.createComment(props.issueNumber, content)
+    if (publishPlatform.value === 'qq') {
+      /* GitHub 登录、署名选的是绑定的 QQ：只带 GitHub 令牌，由中转认人并记到那个 QQ 名下 */
+      await qqWriteApi.createComment(
+        props.issueNumber,
+        content,
+        store.isLoggedIn ? { token: getToken() } : undefined,
+      )
+    } else {
+      await githubWriteApi.createComment(props.issueNumber, content)
+    }
     toast.success('评论已发布')
     body.value = ''
     emit('submitted')
@@ -112,19 +143,22 @@ async function submit() {
       <AlertDescription>{{ errorText }}</AlertDescription>
     </Alert>
 
-    <div class="mt-3 flex items-center justify-between gap-2">
-      <p class="text-muted-foreground flex items-center gap-2 text-xs">
-        <template v-if="store.isLoggedIn">Ctrl / ⌘ + Enter 快速发布</template>
-        <template v-else>登录后即可发表评论</template>
-        <span
-          v-if="locked"
-          class="border-border text-muted-foreground inline-flex shrink-0 items-center gap-1 self-center rounded-full border px-2 py-0.5 text-[10px] leading-none"
-          title="这个对话已被锁定，只有管理员可以继续评论"
-        >
-          <IconLock class="size-2.5" />
-          已锁定 · 仅管理员可评论
-        </span>
-      </p>
+    <div class="mt-3 flex flex-wrap items-center justify-between gap-2">
+      <div class="flex min-w-0 flex-wrap items-center gap-2">
+        <PublishIdentitySwitch ref="switchRef" v-model="publishIdentity" />
+        <p class="text-muted-foreground flex items-center gap-2 text-xs">
+          <template v-if="store.isLoggedIn || store.isQqLoggedIn">Ctrl / ⌘ + Enter 快速发布</template>
+          <template v-else>登录后即可发表评论</template>
+          <span
+            v-if="locked"
+            class="border-border text-muted-foreground inline-flex shrink-0 items-center gap-1 self-center rounded-full border px-2 py-0.5 text-[10px] leading-none"
+            title="这个对话已被锁定，只有管理员可以继续评论"
+          >
+            <IconLock class="size-2.5" />
+            已锁定 · 仅管理员可评论
+          </span>
+        </p>
+      </div>
       <div class="flex items-center gap-2">
         <!-- 这里原来有个「取消」：它只 emit cancel，而父级收到后做的是 replyTo = ''。
              不处于回复状态时那个值本来就是空串，点了当然毫无反应。

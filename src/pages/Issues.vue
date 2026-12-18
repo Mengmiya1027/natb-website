@@ -7,7 +7,7 @@
  * 视觉层次依据 src/components/issue/DESIGN.md：
  *   画布下沉到 bg-muted，卡片抬到 bg-card，边界靠 border + 一层浅阴影。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { toast } from 'vue-sonner'
 
@@ -26,6 +26,7 @@ import IssueDetail from '@/components/issue/IssueDetail.vue'
 import IssueEditor from '@/components/issue/IssueEditor.vue'
 import IssueIntakeDialog from '@/components/issue/IssueIntakeDialog.vue'
 import QqBanDialog from '@/components/issue/QqBanDialog.vue'
+import BoundTokenMissingDialog from '@/components/issue/BoundTokenMissingDialog.vue'
 import IssueUserMenu from '@/components/issue/IssueUserMenu.vue'
 import IssueAdminPanel from '@/components/issue/IssueAdminPanel.vue'
 import { Toaster } from '@/components/ui/sonner'
@@ -184,6 +185,14 @@ const adminOpen = ref(false)
 
 const intakeOpen = ref(false)
 const banOpen = ref(false)
+/* 绑定令牌缺失说明框：进页面时（QQ 已绑定 GitHub 但服务端没有可用令牌）自动弹一次 */
+const boundMissingOpen = ref(false)
+watch(
+  () => store.boundCredentialMissing,
+  (missing) => {
+    if (missing) boundMissingOpen.value = true
+  },
+)
 
 function startCreate() {
   if (!store.canWrite) {
@@ -456,6 +465,7 @@ function onIssueCreated(number) {
     <!-- 新建 Issue 的前置选择：反馈对象 → 反馈类型 -->
     <IssueIntakeDialog v-model:open="intakeOpen" @confirm="onIntakeConfirm" />
     <QqBanDialog v-model:open="banOpen" />
+    <BoundTokenMissingDialog v-model:open="boundMissingOpen" />
 
     <!-- 页面滚动条改成浮在内容上的指示条，不再占横向空间 -->
     <ScrollIndicator />
