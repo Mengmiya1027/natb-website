@@ -102,6 +102,19 @@ html.big-screen-open .nav-layer {
   }
 }
 
+/* sonner 的样式只在 Issue 页加载（src/styles/issue.css 里 @import 过一次）。
+ * 其余页面的 Toaster 里，[data-sonner-toaster] 还停在文档流里，默认的 16px 上下外边距
+ * 会把整页撑出一条 16px 的滚动（Features / UpdateLog 都一样）。
+ * 把 Toaster 的根节点移出文档流：不占高度，也不影响里面 fixed 的提示条。 */
+#app > section[aria-label^='Notifications'] {
+  position: fixed;
+  left: 0;
+  top: 0;
+  width: 0;
+  height: 0;
+  overflow: visible;
+}
+
 /* 窄屏预览框：只为了量准视口，框本身不该抢戏 */
 .frame {
   position: fixed;
