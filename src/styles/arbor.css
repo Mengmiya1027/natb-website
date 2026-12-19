@@ -1,0 +1,90 @@
+/* ────────────────────────────────────────────────────────────────
+ * 花海场景层（移植自 E:\testing 的 Lilac Arbor）。
+ *
+ * 这里只放场景与字体：canvas 宿主、边缘压暗、开场 loader。
+ * 首页的文字版式在 HomePage.vue 的 scoped 样式里，沿用 landing.css 的 token。
+ * ──────────────────────────────────────────────────────────────── */
+
+@font-face {
+  font-family: 'Antonio';
+  font-style: normal;
+  font-weight: 400;
+  font-display: swap;
+  src: url('/fonts/antonio.woff2') format('woff2');
+}
+
+/* 场景层：铺满首屏，垫在文字与导航之下 */
+.arbor-stage {
+  position: absolute;
+  inset: 0;
+  z-index: 0;
+  overflow: hidden;
+  background: #06040a;
+}
+
+#valley {
+  position: absolute;
+  inset: 0;
+}
+
+.js-canvas-container {
+  position: absolute;
+  inset: 0;
+}
+
+/* 引擎自己画 canvas：宽高强制铺满，纵向翻转是花瓣场景的原始朝向 */
+.js-canvas-container canvas {
+  display: block;
+  width: 100% !important;
+  height: 100% !important;
+  transform: scaleY(-1);
+}
+
+#petals {
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+}
+
+.lil-gui {
+  display: none !important;
+}
+
+/* 开场 loader：场景 ready 之前盖住画面，圆点脉冲与原版一致 */
+.arbor-loader {
+  position: fixed;
+  inset: 0;
+  z-index: 3;
+  display: grid;
+  place-items: center;
+  background: #06040a;
+  transition: opacity 0.8s ease;
+}
+
+.arbor-loader.is-gone {
+  opacity: 0;
+  pointer-events: none;
+}
+
+.arbor-loader span {
+  width: 9px;
+  height: 9px;
+  border-radius: 50%;
+  background: #f5efe2;
+  animation: arbor-pulse 1.2s ease-in-out infinite;
+}
+
+@keyframes arbor-pulse {
+  50% {
+    transform: scale(0.4);
+    opacity: 0.4;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .arbor-loader span {
+    animation: none;
+  }
+}
