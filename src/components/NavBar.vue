@@ -6,7 +6,7 @@
  *
  * 顶栏不直接碰宿主的 activeId：条目点击只广播 natb:tab，由 App.vue 校验后落表。
  */
-import { computed, onBeforeUnmount, ref, watch } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useRoute, useRouter } from 'vue-router'
 import { useAnimationStore } from '@/stores/animation'
 import PillNav from './vue-bits/PillNav.vue'
@@ -32,9 +32,30 @@ const brandIcon = import.meta.env.BASE_URL + 'natb-icon.png'
 const trailingIcon = computed(() => currentSong.value?.cover || brandIcon)
 
 const store = useAnimationStore()
+const route = useRoute()
 
-// 首页已经换成常驻顶栏：挂载即显示，不再等粒子上台
-const shown = computed(() => store.isFlying || store.isLanded)
+/* 当前是否在首页壳（仅 / 有左侧 dock）：顶栏在首页要等花海引擎加载完成、
+ * 与首页内容一起入场；不在 /（如 /issue）时不等花海，挂载后直接翻入。 */
+const onHomeRoute = computed(() => route.name === 'home')
+
+/* 首帧先按隐藏渲染，挂载后再置位：这样无论是 /issue 的直接进入还是
+ * 首页的等待信号，都走一次真正的 false → true，翻入过渡才会播放。 */
+const mounted = ref(false)
+let mountRaf = 0
+let mountRaf2 = 0
+onMounted(() => {
+  /* 双 rAF：先让浏览器把首帧的隐藏态画出来，再切到显示，翻入过渡才会真正播放 */
+  mountRaf = requestAnimationFrame(() => {
+    mountRaf2 = requestAnimationFrame(() => {
+      mounted.value = true
+    })
+  })
+})
+
+const shown = computed(() => {
+  if (!mounted.value) return false
+  return onHomeRoute.value ? store.homeEntered : true
+})
 
 /* 入场那一下是 3D 翻转（translateY + rotateX + 父级 perspective）。翻完之后还留着
  * 恒等的 transform，会让整个顶栏一直待在 3D 渲染上下文里，多付一层合成开销。
@@ -55,9 +76,12 @@ watch(
   },
   { immediate: true },
 )
-onBeforeUnmount(() => window.clearTimeout(settleTimer))
+onBeforeUnmount(() => {
+  window.clearTimeout(settleTimer)
+  cancelAnimationFrame(mountRaf)
+  cancelAnimationFrame(mountRaf2)
+})
 
-const route = useRoute()
 const router = useRouter()
 
 /* Issue 是独立路由页（/issue），其余仍是首页壳里的 dock 切换 */

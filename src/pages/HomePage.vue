@@ -9,7 +9,7 @@
  * 仍然是一屏到底：需要展开的内容留在 dock 页里，首页不承担。
  * 视觉值走 src/styles/landing.css 的 token，花海场景样式在 src/styles/arbor.css。
  */
-import { computed, onBeforeUnmount, onMounted, ref } from 'vue'
+import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 
 import SpecularButton from '@/components/vue-bits/SpecularButton.vue'
 import ValleyCanvas from '@/components/arbor/ValleyCanvas.vue'
@@ -42,6 +42,16 @@ const uiOn = ref(warm)
 const soundOn = ref(false)
 
 const valleyRef = ref(null)
+
+/* 内容层淡入的那一刻（花海引擎加载完成、镜头推进完毕）通知外壳：
+ * 顶栏与左侧 dock 跟着一起入场。warm 时 uiOn 初始即 true，立即放行。 */
+watch(
+  uiOn,
+  (on) => {
+    if (on) anim.markHomeEntered()
+  },
+  { immediate: true },
+)
 
 function onReady() {
   loaderGone.value = true

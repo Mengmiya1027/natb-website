@@ -31,7 +31,7 @@ import IconIssue from '~icons/solar/chat-round-dots-bold'
 
 export const DOCK_TABS = [
   { id: 'home', short: '首页', file: 'HomePage.vue', desc: '粒子汇聚 / 标题起飞', comp: HomePage, icon: IconHome },
-  { id: 'features', short: '功能', file: 'Features.vue', desc: '卡片网格 / 大屏模式', comp: Features, icon: IconFeatures },
+  { id: 'features', short: '功能', file: 'Features.vue', desc: 'Vante 纸带 / 自动播放', comp: Features, icon: IconFeatures },
   { id: 'updatelog', short: '更新', file: 'UpdateLog.vue', desc: '3D 卡片轴', comp: UpdateLog, icon: IconUpdateLog },
   /* dockless: 这一页是独立全屏页，从左下角导航坞里隐藏，只留顶栏入口 */
   { id: 'issue', short: 'Issue', file: 'Issues.vue', desc: '问题反馈 / 讨论', comp: Issues, icon: IconIssue, dockless: true },
@@ -58,6 +58,7 @@ export const DOCK_HOME = DOCK_TABS[0].id
  * 页面本体一行都不用动。
  */
 import { onBeforeUnmount, ref } from 'vue'
+import { useAnimationStore } from '@/stores/animation'
 import GlassSurface from './vue-bits/GlassSurface.vue'
 import DockBurst from './DockBurst.vue'
 import IconQQ from '~icons/simple-icons/qq'
@@ -66,6 +67,10 @@ const QQ_URL = 'https://qm.qq.com/q/Cb2vLZtsZ4'
 
 /** 当前选中的标签 id：宿主说了算（v-model 双向绑定 App.vue 的 activeId） */
 const activeId = defineModel({ type: String, default: DOCK_HOME })
+
+/* 左侧 dock 仅挂在 / 的 HomeShell 里：等花海引擎加载完成、首页内容淡入
+ * （HomePage 的 uiOn → store.homeEntered）后再跟着一起入场 */
+const anim = useAnimationStore()
 
 
 // 模板只能引用 <script setup> 的绑定，这里把注册表接进来
@@ -118,7 +123,7 @@ onBeforeUnmount(() => window.clearTimeout(fxTimer))
 <template>
   <!-- 两层：底下是一块液态玻璃（边缘用 SVG 位移贴图折射背景、中间清透），
        上面照旧是那组圆形图标按钮。玻璃只做背景，不参与任何按钮样式。 -->
-  <div class="hd" :class="{ 'is-on-light': activeId === 'features' }">
+  <div class="hd" :class="{ 'is-shown': anim.homeEntered }">
     <GlassSurface
       class="hd__glass"
       width="100%"
@@ -152,7 +157,6 @@ onBeforeUnmount(() => window.clearTimeout(fxTimer))
 
       <span
         class="hd__split"
-        :class="{ 'is-on-light': activeId === 'features' }"
         aria-hidden="true"
       ></span>
 
@@ -187,7 +191,13 @@ onBeforeUnmount(() => window.clearTimeout(fxTimer))
   /* .dock-content.left = left-2(8px) + inner 的 m-2(8px) */
   left: 16px;
   top: 50%;
-  translate: 0 -50%;
+  translate: -18px -50%;
+  /* 入场前隐藏：等花海引擎加载完成（anim.homeEntered）再跟着首页内容一起滑入 */
+  opacity: 0;
+  pointer-events: none;
+  transition:
+    opacity 600ms ease,
+    translate 1.2s ease;
   z-index: 2147483000; /* 高于站内一切 */
   /* 未选中的图标就是纯白：按钮是 color: inherit，这里不给颜色它们会继承正文色 */
   color: var(--bew-text-1);
@@ -218,6 +228,13 @@ onBeforeUnmount(() => window.clearTimeout(fxTimer))
    * 消失，所以 is-active 换墨色。不用 mix-blend-mode：那会让整层失去合成缓存，
    * 实测每次点击多付 60ms 以上的重绘。 */
   --fx-ink: 255 255 255;
+}
+
+/* 入场完成态：与顶栏同一套节奏（透明度 600ms + 位移 1.2s） */
+.hd.is-shown {
+  opacity: 1;
+  translate: 0 -50%;
+  pointer-events: auto;
 }
 
 /* 背景层：只负责玻璃材质，铺满整条胶囊，永远不吃指针 */
@@ -364,7 +381,11 @@ onBeforeUnmount(() => window.clearTimeout(fxTimer))
     left: 12px;
     top: auto;
     bottom: 12px;
-    translate: none;
+    translate: -18px 0;
+  }
+
+  .hd.is-shown {
+    translate: 0 0;
   }
 }
 </style>

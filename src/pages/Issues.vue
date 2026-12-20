@@ -151,8 +151,8 @@ onMounted(async () => {
   mediaQuery = window.matchMedia?.('(prefers-color-scheme: dark)')
   mediaQuery?.addEventListener?.('change', onSystemThemeChange)
 
-  /* 站点顶栏的显示由开场动画的「已落位」状态控制；
-   * 直接打开 /issue 时不会经过首页动画，必须在这里主动落位，否则顶栏不出现。 */
+  /* 顶栏在 /issue 上不等花海入场信号（见 NavBar 的 onHomeRoute），挂载即翻入；
+   * 这里落位开场动画阶段，供其它依赖 isLanded 的页面/逻辑使用。 */
   anim.land()
   store.applyTheme()
   await store.bootstrap()

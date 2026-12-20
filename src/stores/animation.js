@@ -15,6 +15,19 @@ function setupAnimation() {
   const isLanded = computed(() => current.value === 'landed')
   const isIntro = computed(() => playing.value)
 
+  /* 首页花海入场是否已完成：顶栏与左侧 dock 等它变为 true 才跟着一起入场。
+   * 进入 / 时由 HomeShell 重置、HomePage 在内容层淡入（uiOn）时置位；
+   * 不在 / 的页面（如 /issue）顶栏不等这个信号。 */
+  const homeEntered = ref(false)
+
+  function markHomeEntered() {
+    homeEntered.value = true
+  }
+
+  function resetHomeEntered() {
+    homeEntered.value = false
+  }
+
   function setStage(stage) {
     current.value = stage
     // idle 与 landed 才算停下，done 之后那 1s 还在演
@@ -49,6 +62,9 @@ function setupAnimation() {
     isFlying,
     isLanded,
     isIntro,
+    homeEntered,
+    markHomeEntered,
+    resetHomeEntered,
     setStage,
     begin,
     finish,

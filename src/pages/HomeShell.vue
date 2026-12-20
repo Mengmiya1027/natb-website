@@ -15,10 +15,20 @@ const activeId = ref(DOCK_HOME)
 const activeTab = computed(() => DOCK_TABS.find((t) => t.id === activeId.value) ?? DOCK_TABS[0])
 
 const anim = useAnimationStore()
+
+/* 每次进入 /（HomeShell 重新挂载）都先把外壳入场信号归零：
+ * 默认落在首页，顶栏与 dock 等花海引擎加载完成（HomePage 的 uiOn）再入场。
+ * 引擎已加载过时 HomePage 的 warm 分支会在同一轮把它置回 true，不会闪烁。 */
+anim.resetHomeEntered()
+
 watch(
   activeId,
   () => {
-    if (activeId.value !== DOCK_HOME) anim.land()
+    if (activeId.value !== DOCK_HOME) {
+      anim.land()
+      /* 切到非首页的 dock 页：首页已卸载，不会再有花海回调，外壳直接放行 */
+      anim.markHomeEntered()
+    }
   },
   { flush: 'post' },
 )
